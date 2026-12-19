@@ -34,9 +34,12 @@ M5 Pro, 64 GB, macOS 27.2, MLX 0.32.5. I used 8-bit KV and sampled answers. Rate
 |---|---|---|
 | One session, short prompts | 40.4 | 45.9 |
 | Three sessions, short prompts | 24.7 | 30.0 |
+| Three sessions, 64K tokens each, warm | 17.6 | 18.6 |
 | Three sessions, 988K tokens each | 5.4 | 6.8 |
 
 I ran `check.py` on the public wheels with local copies of the pinned models. It measures six single requests and three batches of three, after warmup. All 15 answers reached the 384-token cap. This measures decode speed; the earlier eight-prompt benchmark below uses different prompts.
+
+At 64K the first token took 163 s on a cold read and 2.08 s on the next turn. The warm result covers four rounds after the first. Across all five rounds the median was 17.4 tok/s per session.
 
 The 988K test used three rounds of three 256-token answers on the same cached document. The process peaked at 45 GB. In a [separate cache test](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/full-cache/), time to first token was 2 h 04 min on the first read, 7.4 s on the next turn and 10.8 s after a server restart.
 
@@ -68,7 +71,7 @@ Stored sessions take about 46 GB of disk per 1M tokens.
 ## Know this
 
 - An earlier oMLX release caused [kernel panics on an M2 Ultra](https://github.com/jundot/omlx/issues/435). When one session finishes alongside others, this build waits 50 ms after synchronization before clearing each large layer's buffers. I saw no crash on my M5 Pro. I have not verified the delay on the affected hardware. See [the draft fix](https://github.com/jundot/omlx/pull/6666).
-- Text and images work. Video input is not tested.
+- Text and images passed the checks. The pinned engine [rejects video input](https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/video-engine2.json) for Glimmer with HTTP 400.
 - Greedy text can differ when two tokens are nearly tied, as in stock oMLX.
 
 - The recipe leaves today's date out of the prompt. Changing the date at midnight invalidates the cached prefix. Include the date in your question when it matters.
