@@ -27,4 +27,5 @@ uv venv -q --clear --managed-python --python "$PYTHON_VERSION" "$ROOT/venv"
 echo "== models"
 "$ROOT/venv/bin/hf" download "$TARGET_REPO" --revision "$TARGET_REV" --local-dir "$ROOT/models/glimmer15" > /dev/null
 "$ROOT/venv/bin/hf" download "$DRAFT_REPO" --revision "$DRAFT_REV" --local-dir "$ROOT/drafter" > /dev/null
+"$ROOT/venv/bin/python" "$HERE/check_models.py" "$ROOT"
 echo "Installed in $ROOT. Start it with ./serve.sh"

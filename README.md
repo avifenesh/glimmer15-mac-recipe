@@ -1,16 +1,26 @@
 # Muse Glimmer 1.5 30B on a Mac
 
-Meta's Muse Glimmer 1.5 30B with its drafter, 8-bit KV and up to three sessions at once, on one Mac with Apple Silicon. The engine is oMLX with my changes, pinned and prebuilt. It does not wait for any of them to be merged.
+I ran three sessions of Meta's Muse Glimmer 1.5 30B at 988K tokens each on a 64 GB M5 Pro. The recipe installs the [oQ4e model](https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-oQ4e-MLX), its [DFlash drafter](https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-INT4-assistant-MLX-g128) and my prebuilt oMLX fork with 8-bit KV. The engine stays pinned as upstream changes.
 
 ## Install
 
-Needs macOS 15 or newer, [uv](https://docs.astral.sh/uv/getting-started/installation/) and 25 GB of disk, plus disk for stored sessions. No Xcode.
+Needs Apple Silicon, macOS 15 or newer, [uv](https://docs.astral.sh/uv/getting-started/installation/) and 25 GB of disk, plus space for stored sessions. You can [download the source](https://github.com/avifenesh/glimmer15-mac-recipe/archive/refs/heads/main.zip) and unpack it, or use Git:
 
 ```bash
-./install.sh            # engine and models into ~/glimmer15, about 19 GB of downloads
-./serve.sh              # http://127.0.0.1:8017/v1, model name glimmer15
-python3 check.py        # in a second terminal: an answer, then the speed of one and three sessions
+git clone https://github.com/avifenesh/glimmer15-mac-recipe.git
+cd glimmer15-mac-recipe
 ```
+
+From the recipe directory:
+
+```bash
+./install.sh            # about 19 GB of model downloads into ~/glimmer15
+./serve.sh              # http://127.0.0.1:8017/v1, model name glimmer15
+```
+
+In a second terminal, from the same recipe directory, run `~/glimmer15/venv/bin/python check.py`. It warms the model, then measures one session and three at once. For a different port, pass it as an argument to `check.py`.
+
+The installer checks the wheels and the SHA-256 hashes of both models' weights, indexes and inference configuration. If the download stops halfway, run `./install.sh` again. For a checksum mismatch, use a fresh `ROOT` for both installation and serving.
 
 The server speaks the OpenAI chat API and listens on this Mac only. Use temperature 1.0, top_p 0.95, top_k 64.
 
@@ -18,19 +28,27 @@ The server speaks the OpenAI chat API and listens on this Mac only. Use temperat
 
 ## Measured
 
-M5 Pro, 64 GB, macOS 27.2, installed by this recipe. Sampled answers, 8-bit KV. tok/s of each session, median and best:
+M5 Pro, 64 GB, macOS 27.2, MLX 0.32.5. I used 8-bit KV and sampled answers. Rates are decode tokens per second per session. [Raw measurements](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/recipe/).
 
-| | This recipe | oMLX 0.8.7 |
+| Current engine (`glimmer15-recipe-2`) | Median | Best |
 |---|---|---|
-| One session, short prompts | 40.2 | 24.0 |
-| Three sessions, short prompts | 25.1, up to 30.3 | 13.4, up to 13.7 |
-| Three sessions, 64K-token document | 17.6, up to 20.8 | 11.9, up to 12.1 |
-| One session, 988K tokens | 14.2, up to 14.6 | not measured |
-| Three sessions, 988K tokens | 5.4, up to 6.8 | not measured |
+| Three sessions, 988K tokens each | 5.4 | 6.8 |
 
-- First read of a 64K-token document: 167 s. The next turn on it: 2.1 s.
-- First read of 988K tokens: about 2 hours, once. The session is stored on disk and the next turn starts in about 7 s, also after a restart.
-- Memory: 20 GB loaded, 45 GB at the peak of three 988K-token sessions.
+The 988K test used three rounds of three 256-token answers on the same cached document. The process peaked at 45 GB. In a [separate cache test](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/full-cache/), time to first token was 2 h 04 min on the first read, 7.4 s on the next turn and 10.8 s after a server restart.
+
+### Earlier engine comparison
+
+These runs used `glimmer15-recipe-1`, before the [memory release delay](https://github.com/avifenesh/omlx/compare/glimmer15-recipe-1...glimmer15-recipe-2). The [stock baseline](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/upstream/) was oMLX at `ac72c2f8`.
+
+| Workload | Recipe 1 | Stock |
+|---|---:|---:|
+| One session, short prompts, total tokens / decode time | 40.2 | 24.0 |
+| Three sessions, short prompts, median | 25.1 | 13.4 |
+| Three sessions, 64K tokens, warm median | 17.6 | 11.9 |
+| One session, 988K tokens, warm median | 14.2 | unmeasured |
+| Three sessions, 988K tokens, median | 5.5 | unmeasured |
+
+The single-session short run used 9,216 tokens over 24 answers. Warm medians exclude the first round. The three-session 988K medians include every round.
 
 ## What fits which Mac
 
@@ -39,18 +57,17 @@ M5 Pro, 64 GB, macOS 27.2, installed by this recipe. Sampled answers, 8-bit KV. 
 | 64 GB | three sessions of 988K tokens, measured |
 | 48 GB | about 2.3M tokens, for example two of 1M or three of 750K. An estimate, not run on a 48 GB Mac |
 
-macOS limits how much memory the GPU may use. A 48 GB Mac will need the limit raised for long sessions: `sudo sysctl iogpu.wired_limit_mb=40960` gives the GPU 40 GB until the next restart. That value is not tested.
+The 48 GB estimate assumes 40 GB available to the GPU. The stock macOS limit and other apps can reduce that budget.
 
 Stored sessions take about 46 GB of disk per 1M tokens.
 
 ## Know this
 
-- When a long session finishes next to others, the engine frees its GPU memory within a second. oMLX waits eight steps there, because in March 2026 an immediate release crashed some M1 and M2 Macs. This build waits 50 ms per layer first, longer than the 10 to 40 ms that race needed. I saw no crash on an M5 Pro with macOS 27.2. Older chips and macOS versions are not tested. The question is open in [jundot/omlx#6666](https://github.com/jundot/omlx/pull/6666).
-- Tested on one Mac, an M5 Pro. Older chips have no tensor unit and will be slower.
+- An earlier oMLX release caused [kernel panics on an M2 Ultra](https://github.com/jundot/omlx/issues/435). When one session finishes alongside others, this build waits 50 ms after synchronization before clearing each large layer's buffers. I saw no crash on my M5 Pro. I have not verified the delay on the affected hardware. See [the draft fix](https://github.com/jundot/omlx/pull/6666).
 - Text and images work. Video input is not tested.
 - Greedy text can differ when two tokens are nearly tied, as in stock oMLX.
 
-- The model is not told today's date. Its template puts the date at the top of every prompt, and at midnight that would make every stored session unusable and read again. If an answer needs the date, put it in the question.
+- The recipe leaves today's date out of the prompt. Changing the date at midnight invalidates the cached prefix. Include the date in your question when it matters.
 
 ## The engine
 
