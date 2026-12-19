@@ -1,0 +1,1 @@
+The scripts here are Apache-2.0. The engine is oMLX (Apache-2.0) with my changes. The wheels also hold mlx-lm, mlx-vlm, mlx-embeddings and mlx-audio at the commits oMLX pins, under their own licenses inside each wheel. The models are under Meta's license and usage policy, shipped in their repos.
