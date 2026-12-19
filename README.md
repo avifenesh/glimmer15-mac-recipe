@@ -32,13 +32,17 @@ M5 Pro, 64 GB, macOS 27.2, MLX 0.32.5. I used 8-bit KV and sampled answers. Rate
 
 | Current engine (`glimmer15-recipe-2`) | Median | Best |
 |---|---|---|
+| One session, short prompts | 40.4 | 45.9 |
+| Three sessions, short prompts | 24.7 | 30.0 |
 | Three sessions, 988K tokens each | 5.4 | 6.8 |
+
+I ran `check.py` on the public wheels with local copies of the pinned models. It measures six single requests and three batches of three, after warmup. All 15 answers reached the 384-token cap. This measures decode speed; the earlier eight-prompt benchmark below uses different prompts.
 
 The 988K test used three rounds of three 256-token answers on the same cached document. The process peaked at 45 GB. In a [separate cache test](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/full-cache/), time to first token was 2 h 04 min on the first read, 7.4 s on the next turn and 10.8 s after a server restart.
 
 ### Earlier engine comparison
 
-These runs used `glimmer15-recipe-1`, before the [memory release delay](https://github.com/avifenesh/omlx/compare/glimmer15-recipe-1...glimmer15-recipe-2). The [stock baseline](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/upstream/) was oMLX at `ac72c2f8`.
+These runs used `glimmer15-recipe-1`, before the [memory release delay](https://github.com/avifenesh/omlx/compare/glimmer15-recipe-1...glimmer15-recipe-2). The [stock baseline](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/upstream/) was oMLX at `ac72c2f8`. Both recipe builds quantized the drafter's remaining 11 BF16 linear layers to 4 bits in groups of 64 at load. Stock left those layers in BF16. The comparison includes that difference, so it cannot isolate the speedup from the engine changes.
 
 | Workload | Recipe 1 | Stock |
 |---|---:|---:|

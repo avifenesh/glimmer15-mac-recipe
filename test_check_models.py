@@ -37,3 +37,14 @@ class VerifyModels(unittest.TestCase):
         (self.root / "models/glimmer15/extra.safetensors").touch()
         with self.assertRaisesRegex(ValueError, "Unexpected weights"):
             verify(self.root, self.manifest)
+
+    def test_override_files(self):
+        for name in ("models/glimmer15/chat_template.json", "drafter/mask_embedding.pt"):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.touch()
+                try:
+                    with self.assertRaisesRegex(ValueError, "Unexpected"):
+                        verify(self.root, self.manifest)
+                finally:
+                    path.unlink()

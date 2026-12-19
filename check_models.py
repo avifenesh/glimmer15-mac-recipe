@@ -11,6 +11,9 @@ def verify(root, manifest):
         expected[root / name] = digest
     if not expected:
         raise ValueError("Empty model manifest")
+    for name in ("models/glimmer15/chat_template.json", "drafter/mask_embedding.pt"):
+        if (root / name).exists():
+            raise ValueError(f"Unexpected model override: {name}. Use a clean ROOT.")
     for directory in {path.parent for path in expected}:
         for shard in directory.glob("*.safetensors"):
             if shard not in expected:

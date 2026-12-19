@@ -4,13 +4,23 @@ import os
 import pathlib
 import sys
 
+from omlx.model_settings import SETTINGS_VERSION
+
 root = pathlib.Path(sys.argv[1])
 path = root / "state" / "model_settings.json"
 data = json.loads(path.read_text()) if path.exists() else {"models": {}}
+if data.get("version") != SETTINGS_VERSION:
+    if "version" in data or set(data.get("models", {})) - {"glimmer15"}:
+        sys.exit("Incompatible model settings. Use a separate ROOT for this recipe.")
+    data["version"] = SETTINGS_VERSION
 data.setdefault("models", {}).setdefault("glimmer15", {}).update(
     dflash_enabled=True,
     dflash_draft_model=str(root / "drafter"),
-    dflash_draft_quant_enabled=False,  # the drafter is already quantized
+    # Match the measured build: quantize the 11 remaining BF16 linear layers.
+    # Older recipe files omitted the version; oMLX dropped their false flag.
+    dflash_draft_quant_enabled=True,
+    dflash_draft_quant_weight_bits=4,
+    dflash_draft_quant_group_size=64,
     turboquant_kv_enabled=True,
     turboquant_kv_scheme="affine8",
     turboquant_kv_bits=8,
