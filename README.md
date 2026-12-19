@@ -26,7 +26,7 @@ M5 Pro, 64 GB, macOS 27.2, installed by this recipe. Sampled answers, 8-bit KV. 
 | Three sessions, short prompts | 25.1, up to 30.3 | 13.4, up to 13.7 |
 | Three sessions, 64K-token document | 17.6, up to 20.8 | 11.9, up to 12.1 |
 | One session, 988K tokens | 14.2, up to 14.6 | not measured |
-| Three sessions, 988K tokens | 5.5, up to 6.6 | not measured |
+| Three sessions, 988K tokens | 5.4, up to 6.8 | not measured |
 
 - First read of a 64K-token document: 167 s. The next turn on it: 2.1 s.
 - First read of 988K tokens: about 2 hours, once. The session is stored on disk and the next turn starts in about 7 s, also after a restart.
@@ -45,11 +45,13 @@ Stored sessions take about 46 GB of disk per 1M tokens.
 
 ## Know this
 
-- The engine frees GPU memory the moment a long session finishes. oMLX's author waits eight steps there because of old kernel panics. I saw none. The question is open in [jundot/omlx#6666](https://github.com/jundot/omlx/pull/6666).
+- When a long session finishes next to others, the engine frees its GPU memory within a second. oMLX waits eight steps there, because in March 2026 an immediate release crashed some M1 and M2 Macs. This build waits 50 ms per layer first, longer than the 10 to 40 ms that race needed. I saw no crash on an M5 Pro with macOS 27.2. Older chips and macOS versions are not tested. The question is open in [jundot/omlx#6666](https://github.com/jundot/omlx/pull/6666).
 - Tested on one Mac, an M5 Pro. Older chips have no tensor unit and will be slower.
 - Text and images work. Video input is not tested.
 - Greedy text can differ when two tokens are nearly tied, as in stock oMLX.
 
+- The model is not told today's date. Its template puts the date at the top of every prompt, and at midnight that would make every stored session unusable and read again. If an answer needs the date, put it in the question.
+
 ## The engine
 
-Tag [`glimmer15-recipe-1`](https://github.com/avifenesh/omlx/tree/glimmer15-recipe-1) of my oMLX fork: oMLX main at `ac72c2f8` plus the changes in [CHANGES.md](CHANGES.md). `./upstream.sh` shows which are merged. When all of them are in an oMLX release, stock oMLX replaces this build. Until then nothing here changes by itself.
+Tag [`glimmer15-recipe-2`](https://github.com/avifenesh/omlx/tree/glimmer15-recipe-2) of my oMLX fork: oMLX main at `ac72c2f8` plus the changes in [CHANGES.md](CHANGES.md). `./upstream.sh` shows which are merged. When all of them are in an oMLX release, stock oMLX replaces this build. Until then nothing here changes by itself.
