@@ -14,5 +14,6 @@
 | A finished session leaves without a memory spike | [#6666](https://github.com/jundot/omlx/pull/6666) |
 | A joining session leaves less freed memory behind | branch `perf/batch-join-per-layer` |
 | Long sessions grow one layer at a time | branch `perf/packed-batch-early-growth` |
+| Native video input for Muse Glimmer: paired frames, timestamps and per-clip cache keys | [engine 3](https://github.com/avifenesh/omlx/compare/glimmer15-recipe-2...glimmer15-recipe-3) |
 
 Build the wheels yourself: check out the tag on a Mac with full Xcode and run `MACOSX_DEPLOYMENT_TARGET=15.0 OMLX_WITH_CUSTOM_KERNEL=1 pip wheel --no-deps .` with Python 3.12.

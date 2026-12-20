@@ -26,11 +26,39 @@ The server speaks the OpenAI chat API and listens on this Mac only. Use temperat
 
 `ROOT`, `PORT`, `SESSIONS` and `CACHE_GB` change the defaults, for example `SESSIONS=2 CACHE_GB=100 ./serve.sh`.
 
-## Measured
+## Video input
+
+For an existing installation, stop the server, run `git pull --ff-only` and `./install.sh` in the recipe directory, then restart `./serve.sh`. Keep the same `ROOT` to reuse your weights. The new engine is `glimmer15-recipe-3`.
+
+Send an inline MP4 to `/v1/chat/completions`. This example reads a file on the client. The server accepts a base64 data URI and rejects file paths and remote links.
+
+```python
+import base64
+import json
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+clip = base64.b64encode(Path("clip.mp4").read_bytes()).decode("ascii")
+parts = [
+    {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{clip}"}},
+    {"type": "text", "text": "What happens first, and what changes at the end?"},
+]
+body = {"model": "glimmer15", "messages": [{"role": "user", "content": parts}]}
+request = Request("http://127.0.0.1:8017/v1/chat/completions",
+                  data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+with urlopen(request, timeout=300) as response:
+    print(json.load(response)["choices"][0]["message"]["content"])
+```
+
+The engine samples at 2 frames per second, up to 64 frames spread across the whole clip. Glimmer reads pairs of frames with timestamps. Brief events can fall between samples. Use a clip with at least two frames, at most 200 MiB before base64 encoding. Video requests can include text. Keep still images and audio out of those requests. The engine ignores the soundtrack.
+
+Run `~/glimmer15/venv/bin/python check_video.py` to test your server. It sends a six-second MP4, reverses the color sequence, then resends the first clip to check cache reuse.
+
+## Text benchmarks
 
 M5 Pro, 64 GB, macOS 27.2, MLX 0.32.5. I used 8-bit KV and sampled answers. Rates are decode tokens per second per session. [Raw measurements](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/recipe/).
 
-| Current engine (`glimmer15-recipe-2`) | Median | Best |
+| Engine `glimmer15-recipe-2` | Median | Best |
 |---|---|---|
 | One session, short prompts | 40.4 | 45.9 |
 | Three sessions, short prompts | 24.7 | 30.0 |
@@ -71,11 +99,11 @@ Stored sessions take about 46 GB of disk per 1M tokens.
 ## Know this
 
 - An earlier oMLX release caused [kernel panics on an M2 Ultra](https://github.com/jundot/omlx/issues/435). When one session finishes alongside others, this build waits 50 ms after synchronization before clearing each large layer's buffers. I saw no crash on my M5 Pro. I have not verified the delay on the affected hardware. See [the draft fix](https://github.com/jundot/omlx/pull/6666).
-- Text and images passed the checks. The pinned engine [rejects video input](https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/video-engine2.json) for Glimmer with HTTP 400.
+- I tested video and still images on the third engine. The table above records text speeds on the second engine, which [rejected video](https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/video-engine2.json).
 - Greedy text can differ when two tokens are nearly tied, as in stock oMLX.
 
 - The recipe leaves today's date out of the prompt. Changing the date at midnight invalidates the cached prefix. Include the date in your question when it matters.
 
 ## The engine
 
-Tag [`glimmer15-recipe-2`](https://github.com/avifenesh/omlx/tree/glimmer15-recipe-2) of my oMLX fork: oMLX main at `ac72c2f8` plus the changes in [CHANGES.md](CHANGES.md). `./upstream.sh` shows which are merged. When all of them are in an oMLX release, stock oMLX replaces this build. Until then nothing here changes by itself.
+Tag [`glimmer15-recipe-3`](https://github.com/avifenesh/omlx/tree/glimmer15-recipe-3) of my oMLX fork: oMLX main at `ac72c2f8` plus the changes in [CHANGES.md](CHANGES.md). `./upstream.sh` shows which pull requests have merged. The installer uses the exact versions in `pins.env`.
