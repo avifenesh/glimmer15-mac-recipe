@@ -5,7 +5,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 numbers=$(sed -nE 's@.*https://github\.com/jundot/omlx/pull/([0-9]+)\).*@\1@p' "$here/CHANGES.md")
 [[ -n "$numbers" ]] || { echo "No upstream pull requests found." >&2; exit 1; }
 use_gh=false
-if command -v gh >/dev/null && gh auth status --hostname github.com >/dev/null 2>&1; then
+if command -v gh >/dev/null && gh auth status --active --hostname github.com >/dev/null 2>&1; then
   use_gh=true
 fi
 for n in $numbers; do
