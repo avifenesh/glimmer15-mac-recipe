@@ -28,7 +28,7 @@ The server speaks the OpenAI chat API and listens on this Mac only. Use temperat
 
 ## Video input
 
-For an existing installation, stop the server, run `git pull --ff-only` and `./install.sh` in the recipe directory, then restart `./serve.sh`. Keep the same `ROOT` to reuse your weights. The new engine is `glimmer15-recipe-3`.
+For an existing installation, stop the server. Update a Git checkout with `git pull --ff-only`, or download and unpack the latest ZIP. Run `./install.sh` from the updated directory, then restart `./serve.sh`. Keep the same `ROOT` to reuse your weights. The new engine is `glimmer15-recipe-3`.
 
 Send an inline MP4 to `/v1/chat/completions`. This example reads a file on the client. The server accepts a base64 data URI and rejects file paths and remote links.
 

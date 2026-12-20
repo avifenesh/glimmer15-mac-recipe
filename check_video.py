@@ -69,8 +69,11 @@ def main():
         colors = re.findall(r"[a-z]+", answer.lower())
         if choice["finish_reason"] != "stop" or colors != expected:
             raise SystemExit("The answer did not match the frame order.")
-    if not result["usage"].get("prompt_tokens_details", {}).get("cached_tokens"):
-        raise SystemExit("The repeated clip did not reuse the prompt cache.")
+    usage = result["usage"]
+    cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+    # The repeated fixture has 1,380 prompt tokens, with two uncached at the end.
+    if cached < usage["prompt_tokens"] - 2:
+        raise SystemExit("The repeated request did not reuse the full video prefix.")
 
 
 if __name__ == "__main__":
