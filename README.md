@@ -54,7 +54,9 @@ with urlopen(request, timeout=300) as response:
 
 The engine samples at 2 frames per second, up to 64 frames spread across the whole clip. Glimmer reads pairs of frames with timestamps. Brief events can fall between samples. Use a clip with at least two frames, at most 200 MiB before base64 encoding. Video requests can include text. Keep still images and audio out of those requests. The engine ignores the soundtrack.
 
-Run `~/glimmer15/venv/bin/python check_video.py` to test your server. It sends a six-second MP4, reverses the color sequence, then resends the first clip to check cache reuse.
+Video tokens count toward the context limit. Cache keys include the clip and its preprocessing settings. If the decoder cannot seek to a sampled frame, the server rejects the clip.
+
+Run `~/glimmer15/venv/bin/python check_video.py` to test your server. It sends a six-second MP4, reverses the color sequence, then resends the first clip to check cache reuse. It also checks that malformed video returns HTTP 400.
 
 ## Text benchmarks
 

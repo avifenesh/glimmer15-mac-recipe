@@ -28,7 +28,7 @@ def clip(path, colors):
     return "data:video/mp4;base64," + base64.b64encode(path.read_bytes()).decode()
 
 
-def ask(port, url):
+def ask(port, url, *, invalid=False):
     content = [
         {"type": "video_url", "video_url": {"url": url}},
         {"type": "text", "text": "List each distinct color in order of appearance. Give only the names."},
@@ -47,8 +47,13 @@ def ask(port, url):
     )
     try:
         with urllib.request.urlopen(req, timeout=180) as response:
+            if invalid:
+                raise SystemExit("The server accepted an invalid MP4.")
             return json.load(response)
     except urllib.error.HTTPError as exc:
+        if invalid and exc.code == 400:
+            exc.close()
+            return {"invalid_mp4_status": 400}
         raise SystemExit(f"HTTP {exc.code}: {exc.read(512).decode(errors='replace')}") from exc
 
 
@@ -74,6 +79,8 @@ def main():
     # The repeated fixture has 1,380 prompt tokens, with two uncached at the end.
     if cached < usage["prompt_tokens"] - 2:
         raise SystemExit("The repeated request did not reuse the full video prefix.")
+    malformed = "data:video/mp4;base64," + base64.b64encode(b"invalid mp4").decode()
+    print(json.dumps(ask(args.port, malformed, invalid=True)), flush=True)
 
 
 if __name__ == "__main__":
