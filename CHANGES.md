@@ -12,13 +12,13 @@
 | Prefill's temporary files no longer push a session out of the cache | [#6664](https://github.com/jundot/omlx/pull/6664) |
 | The cache never drops the start of a session first | [#6665](https://github.com/jundot/omlx/pull/6665) |
 | A finished session leaves without a memory spike | [#6666](https://github.com/jundot/omlx/pull/6666) |
-| A joining session leaves less freed memory behind | branch `perf/batch-join-per-layer` |
-| Long sessions grow one layer at a time | branch `perf/packed-batch-early-growth` |
-| Native video input for Muse Glimmer: paired frames, timestamps and per-clip cache keys | [engine 3](https://github.com/avifenesh/omlx/compare/glimmer15-recipe-2...glimmer15-recipe-3) |
-| Use each packed row's own causal boundary, including on the tiled fallback | [branch](https://github.com/avifenesh/omlx/tree/perf/glimmer-implicit-mask) |
-| Fit the default Glimmer draft block for three requests into 15 matrix rows on M5 | [branch](https://github.com/avifenesh/omlx/tree/perf/glimmer-tile) |
-| Read the last sliding-window snapshot and all global KV when warming an SSD prefix | [branch](https://github.com/avifenesh/omlx/tree/perf/rotating-ssd-prefetch) |
-| Reuse packed storage while a single request joins a batch | [branch](https://github.com/avifenesh/omlx/tree/perf/packed-single-merge) |
+| A joining session leaves less freed memory behind | [#6708](https://github.com/jundot/omlx/pull/6708) |
+| Long sessions grow one layer at a time | [#6712](https://github.com/jundot/omlx/pull/6712) |
+| Native video input for Muse Glimmer: paired frames, timestamps and per-clip cache keys | [#6713](https://github.com/jundot/omlx/pull/6713) |
+| Use each packed row's own causal boundary, including on the tiled fallback | [#6711](https://github.com/jundot/omlx/pull/6711) |
+| Fit the default Glimmer draft block for three requests into 15 matrix rows on M5 | [#6707](https://github.com/jundot/omlx/pull/6707) |
+| Read the last sliding-window snapshot and all global KV when warming an SSD prefix | [#6710](https://github.com/jundot/omlx/pull/6710) |
+| Reuse packed storage while a single request joins a batch | [#6709](https://github.com/jundot/omlx/pull/6709) |
 
 To rebuild the oMLX wheel, check out the tag on a Mac with full Xcode. I used a managed Python 3.12. A Python built for a newer macOS can give the wheel a higher minimum version even when the native binaries target macOS 15.
 
