@@ -64,6 +64,8 @@ Run `~/glimmer15/venv/bin/python check_video.py` to test your server. It sends a
 
 I ran `check.py` on a 64 GB M5 Pro with macOS 27.2, MLX 0.32.5 and the [installed wheels](https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/ceiling/wheel4.json). Median decode was **40.1 tokens/s** for one session and **26.9 tokens/s per session** for three at once. All 15 measured responses reached the 384-token cap. I checked answers separately: `check_batch.py` returned all six reference numbers, and the image cards and video order and replay checks passed.
 
+On a [cached 988K document](https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/ceiling/installed-988k.json), the same installed wheels gave **14.44 tokens/s** for one session and **8.00 tokens/s per session** for three at once. I ran three rounds of each. All 12 responses reached the 512-token cap during reasoning. Longer responses spread the cost of joining a batch over more tokens, so compare the two engine versions using the matched 256-token runs below.
+
 ### Three sessions on the same cached document
 
 I ran three rounds of three requests at 988K tokens each on a 64 GB M5 Pro. The [engine 4 source](https://github.com/avifenesh/omlx/compare/glimmer15-recipe-3...glimmer15-recipe-4) reads 6.40 GiB per request to warm the SSD cache, down from 43.12 GiB. It skips earlier sliding-window snapshots while keeping all the global KV. The stored files are unchanged.
