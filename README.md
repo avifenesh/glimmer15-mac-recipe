@@ -20,6 +20,8 @@ From the recipe directory:
 
 In a second terminal, from the same recipe directory, run `~/glimmer15/venv/bin/python check.py`. It warms the model, then measures one session and three at once. For a different port, pass it as an argument to `check.py`.
 
+Run `~/glimmer15/venv/bin/python check_batch.py` to check the answers separately. It sends three documents of different lengths with a different reference number in each, first with greedy decoding and then with sampling. It checks that each reply contains the right number and stops normally.
+
 The installer checks the wheels and the SHA-256 hashes of both models' weights, indexes and inference configuration. If the download stops halfway, run `./install.sh` again. For a checksum mismatch, use a fresh `ROOT` for both installation and serving.
 
 The server speaks the OpenAI chat API and listens on this Mac only. Use temperature 1.0, top_p 0.95, top_k 64.
@@ -28,7 +30,7 @@ The server speaks the OpenAI chat API and listens on this Mac only. Use temperat
 
 ## Video input
 
-For an existing installation, stop the server. Update a Git checkout with `git pull --ff-only`, or download and unpack the latest ZIP. Run `./install.sh` from the updated directory, then restart `./serve.sh`. Keep the same `ROOT` to reuse your weights. The new engine is `glimmer15-recipe-3`.
+For an existing installation, stop the server. Update a Git checkout with `git pull --ff-only`, or download and unpack the latest ZIP. Run `./install.sh` from the updated directory, then restart `./serve.sh`. Keep the same `ROOT` to reuse your weights. Video input is available from `glimmer15-recipe-3` onward.
 
 Send an inline MP4 to `/v1/chat/completions`. This example reads a file on the client. The server accepts a base64 data URI and rejects file paths and remote links.
 
@@ -55,6 +57,25 @@ The engine samples at 2 frames per second, up to 64 frames spread across the who
 Run `~/glimmer15/venv/bin/python check_video.py` to test your server. It sends a six-second MP4, reverses the color sequence, then resends the first clip to check cache reuse.
 
 ## Text benchmarks
+
+### Installed engine 4
+
+I ran `check.py` on a 64 GB M5 Pro with macOS 27.2, MLX 0.32.5 and the [installed wheels](https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/ceiling/wheel4.json). Median decode was **40.1 tokens/s** for one session and **26.9 tokens/s per session** for three at once. All 15 measured responses reached the 384-token cap. I checked answers separately: `check_batch.py` returned all six reference numbers, and the image cards and video order and replay checks passed.
+
+### Three sessions on the same cached document
+
+I ran three rounds of three requests at 988K tokens each on a 64 GB M5 Pro. The [engine 4 source](https://github.com/avifenesh/omlx/compare/glimmer15-recipe-3...glimmer15-recipe-4) reads 6.40 GiB per request to warm the SSD cache, down from 43.12 GiB. It skips earlier sliding-window snapshots while keeping all the global KV. The stored files are unchanged.
+
+| Three rounds, nine responses per build | Engine 3 | Engine 4 source |
+|---|---:|---:|
+| Median server time to first token per request | 27.49 s | 13.37 s |
+| Median decode tokens/s per request | 5.12 | 6.27 |
+| Median wall time for all three requests | 80.98 s | 57.65 s |
+| Peak process footprint across the run | 45 GB | 45 GB |
+
+I used the same weights, 8-bit KV and sampling settings for both builds. I counted all nine requests per build, including the first round. All 18 responses reached the 256-token limit during reasoning. I checked retrieval separately on the engine 4 source: all three requests at 64K and all three at 988K returned the exact identifier from the first line and stopped normally. [Measurements, commands and memory estimates](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/ceiling/).
+
+### Earlier builds
 
 M5 Pro, 64 GB, macOS 27.2, MLX 0.32.5. I used 8-bit KV and sampled answers. Rates are decode tokens per second per session. [Raw measurements](https://github.com/avifenesh/myron/tree/main/benchmarks/receipts/quant/glimmer15/recipe/).
 
@@ -91,6 +112,7 @@ The single-session short run used 9,216 tokens over 24 answers. Warm medians exc
 |---|---|
 | 64 GB | three sessions of 988K tokens, measured |
 | 48 GB | about 2.3M tokens, for example two of 1M or three of 750K. An estimate, not run on a 48 GB Mac |
+| 24 GB | A 988K session exceeds the budget. I estimate 24.46 GiB for the full model, drafter and KV alone, before working memory and macOS. |
 
 The 48 GB estimate assumes 40 GB available to the GPU. The stock macOS limit and other apps can reduce that budget.
 
@@ -99,11 +121,11 @@ Stored sessions take about 46 GB of disk per 1M tokens.
 ## Know this
 
 - An earlier oMLX release caused [kernel panics on an M2 Ultra](https://github.com/jundot/omlx/issues/435). When one session finishes alongside others, this build waits 50 ms after synchronization before clearing each large layer's buffers. I saw no crash on my M5 Pro. I have not verified the delay on the affected hardware. See [the draft fix](https://github.com/jundot/omlx/pull/6666).
-- I tested video and still images on the third engine. The table above records text speeds on the second engine, which [rejected video](https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/video-engine2.json).
+- Engine 2 [rejected video](https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/video-engine2.json). The [frame-order and replay check](https://github.com/avifenesh/myron/blob/main/benchmarks/receipts/quant/glimmer15/recipe/video-engine3.json) passed on engine 3.
 - Greedy text can differ when two tokens are nearly tied, as in stock oMLX.
 
 - The recipe leaves today's date out of the prompt. Changing the date at midnight invalidates the cached prefix. Include the date in your question when it matters.
 
 ## The engine
 
-Tag [`glimmer15-recipe-3`](https://github.com/avifenesh/omlx/tree/glimmer15-recipe-3) of my oMLX fork: oMLX main at `ac72c2f8` plus the changes in [CHANGES.md](CHANGES.md). `./upstream.sh` shows which pull requests have merged. The installer uses the exact versions in `pins.env`.
+Tag [`glimmer15-recipe-4`](https://github.com/avifenesh/omlx/tree/glimmer15-recipe-4) of my oMLX fork: oMLX main at `ac72c2f8` plus the changes in [CHANGES.md](CHANGES.md). `./upstream.sh` shows which pull requests have merged. The installer uses the exact versions in `pins.env`.
