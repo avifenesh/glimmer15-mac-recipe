@@ -4,7 +4,7 @@ I ran one conversation with two follow-ups on a virtual Apple M6 with 24 GiB. I 
 
 The [Q24 target](https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-oQ4e-24GB-MLX) includes vision and takes 16.97 GB. It uses 4-bit affine language weights in groups of 64 and 4-bit vision weights in groups of 32. The [DFlash2 assistant](https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-INT4-assistant-MLX-g128) uses groups of 128. Q24 names the memory budget. The [larger Mac recipe](../README.md) has different weights and cache files.
 
-The G128 file has 36 packed matrices and 11 BF16 matrices. I pinned oMLX's load-time defaults as well, 4 bits in groups of 64. The [loader](https://github.com/jundot/omlx/blob/7c75ca6aca7a6b1f3b6abefaa29e199a911f692e/omlx/speculative/dflash/__init__.py#L377-L393) skips that conversion for this already quantized checkpoint. The defaults do not change its group size.
+The G128 file has 36 packed projection weights, 11 BF16 projection weights and two BF16 selector codebooks. I pinned the oMLX fallback for unquantized assistants at 4 bits in groups of 64. The [loader](https://github.com/jundot/omlx/blob/7c75ca6aca7a6b1f3b6abefaa29e199a911f692e/omlx/speculative/dflash/__init__.py#L377-L393) skips that conversion for this already quantized checkpoint.
 
 ## Run it
 
