@@ -123,7 +123,12 @@ def install(root, pins):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["install", "check", "serve"])
-    parser.add_argument("--long", action="store_true", help="Use the separately pinned long-context build")
+    builds = parser.add_mutually_exclusive_group()
+    builds.add_argument("--long", dest="build", action="store_const", const="long",
+                        help="Release layout scratch at the next scheduler synchronization")
+    builds.add_argument("--standard", dest="build", action="store_const", const="standard",
+                        help="Keep target projections in the standard layout for cached 260K recall")
+    parser.set_defaults(build="r9")
     parser.add_argument("--port", type=int, default=8026)
     parser.add_argument("--ssd-gib", type=int)
     args = parser.parse_args()
@@ -132,7 +137,7 @@ def main():
     if not 1 <= args.port <= 65535 or (args.ssd_gib is not None and args.ssd_gib <= 0):
         parser.error("Invalid port or SSD size")
     root = Path(os.environ.get("ROOT", "~/glimmer15-q24")).expanduser().resolve()
-    name = "long" if args.long else "r9"
+    name = args.build
     pins = json.loads((HERE / "pins.json").read_bytes())
     spec = pins[name]
     with acquire(root) as lock:

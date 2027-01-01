@@ -35,11 +35,25 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(model["turboquant_kv_scheme"], "affine8")
         self.assertTrue(model["vision_encoder_on_demand"])
         self.assertEqual(model["dflash_verify_mode"], "adaptive")
+        self.assertIs(model["dflash_draft_quant_enabled"], True)
+        self.assertEqual(model["dflash_draft_quant_weight_bits"], 4)
+        self.assertEqual(model["dflash_draft_quant_group_size"], 64)
         self.assertIsNone(model["mtp_fixed_depth"])
         self.assertEqual(model["max_context_window"], 262144)
         configure(self.root, "long", 32)
         self.assertTrue((self.root / "long/state/settings.json").exists())
         self.assertEqual(json.loads((base / "settings.json").read_text()), settings)
+
+    def test_recall_build_has_its_own_source_and_cache(self):
+        pins = json.loads(Path(__file__).with_name("pins.json").read_text())
+        self.assertEqual(pins["standard"]["base"], pins["long"]["base"])
+        self.assertEqual(pins["standard"]["patches"], [*pins["long"]["patches"], "standard.patch"])
+        self.assertNotEqual(pins["standard"]["tree"], pins["long"]["tree"])
+        with acquire(self.root):
+            other = configure(self.root, "long", 25)
+            state = configure(self.root, "standard", 30)
+        self.assertNotEqual(other, state)
+        self.assertEqual(json.loads((other / "settings.json").read_text())["cache"]["ssd_cache_max_size"], "25GB")
 
     def test_unpinned_python_is_rejected(self):
         src = self.root / "omlx"

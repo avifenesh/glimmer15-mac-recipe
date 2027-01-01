@@ -3,6 +3,9 @@
   "models": {
     "glimmer15": {
       "dflash_enabled": true,
+      "dflash_draft_quant_enabled": true,
+      "dflash_draft_quant_weight_bits": 4,
+      "dflash_draft_quant_group_size": 64,
       "turboquant_kv_enabled": true,
       "turboquant_kv_scheme": "affine8",
       "turboquant_kv_bits": 8,

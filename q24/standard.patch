@@ -1,0 +1,10 @@
+--- a/omlx/patches/m6_layout.py
++++ b/omlx/patches/m6_layout.py
+@@ -149,2 +149,7 @@
+     """Switch between ordered verification and regular MLX forward calls."""
++    if not draft:
++        if ordered and not getattr(model, '_logged_control', False):
++            logger.info('M6 long-context control keeps the standard target projections')
++            model._logged_control = True
++        return
+     current = getattr(model, "_m6_ordered", False)

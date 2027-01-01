@@ -4,6 +4,8 @@ I ran one conversation with two follow-ups on a virtual Apple M6 with 24 GiB. I 
 
 The [Q24 target](https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-oQ4e-24GB-MLX) includes vision and takes 16.97 GB. It uses 4-bit affine language weights in groups of 64 and 4-bit vision weights in groups of 32. The [DFlash2 assistant](https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-INT4-assistant-MLX-g128) uses groups of 128. Q24 names the memory budget. The [larger Mac recipe](../README.md) has different weights and cache files.
 
+The G128 file has 36 packed matrices and 11 BF16 matrices. I pinned oMLX's load-time defaults as well, 4 bits in groups of 64. The [loader](https://github.com/jundot/omlx/blob/7c75ca6aca7a6b1f3b6abefaa29e199a911f692e/omlx/speculative/dflash/__init__.py#L377-L393) skips that conversion for this already quantized checkpoint. The defaults do not change its group size.
+
 ## Run it
 
 Use Apple Silicon, macOS 15 or later, Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) and a local SSD. Allow about 19 GB for the model downloads, plus the Python environment and prefix cache. I used a dedicated M6 guest with macOS 26.6.2, MLX 0.33.0 and a 20,480 MiB wired memory limit. The scripts leave the system limit alone. Hardware, macOS and other applications affect how much context fits.
@@ -26,7 +28,9 @@ The OpenAI-compatible endpoint is `http://127.0.0.1:8026/v1`. Use model `glimmer
 
 For the measured greedy path, send `temperature: 0` and set `reasoning_effort` to `low` in both the request and `chat_template_kwargs`. The [client](check.py) fixes the template date to keep the prefix stable. The default settings use temperature 1, top-p 0.95 and top-k 64. The server processes one request at a time. For video and queued requests try `~/glimmer15-q24/venv/bin/python check_video.py 8026` and `~/glimmer15-q24/venv/bin/python check_batch.py 8026`.
 
-I ran the release checks separately from the benchmarks. R9 passed three text turns, a solid blue image, a video in both frame orders, a video cache replay and six queued requests at temperatures 0 and 1. It rejected the malformed MP4 with HTTP 400. oMLX crossed its soft memory threshold during video and returned to normal. macOS memory pressure stayed normal at the checks.
+Video tokens count toward the prompt limit. oMLX uses both the clip and the frame preprocessing settings to identify a cached prefix. It rejects the clip if it cannot seek to a requested frame. It ignores the soundtrack. Send video with text in its own request, separate from still images or audio.
+
+I ran the release checks separately from the benchmarks. R9 and the long build each passed three text turns, a solid blue image, a video in both frame orders, a video cache replay and six queued requests at temperatures 0 and 1. Both rejected the malformed MP4 with HTTP 400. R9 crossed the engine's soft memory threshold during video and returned to normal. The long build stayed below the threshold. macOS memory pressure stayed normal at the checks.
 
 ## Three-turn conversations
 
@@ -65,6 +69,21 @@ With 129,024 tokens cached, one three-turn run per task reached 22.84 tokens/s o
 
 At **260,353 input tokens** the cold server answered all three recall questions. It took 4,692 seconds to the first token and failed the prefix reuse check. With 14.31 GiB free at launch, the effective SSD budget fell below the chain size. After recovering the cached pages, a new server reused 260,351 tokens and passed all three questions. Allow about 11.44 GiB for that prefix and up to another 9.69 GiB for temporary snapshots, plus room for swap and replies.
 
+### Short follow-ups near 260K
+
+```sh
+./q24/install.sh --standard
+./q24/serve.sh --standard --ssd-gib 25
+```
+
+This third build keeps target weights in their standard MLX layout between turns. It retains the ordered verifier and the packed assistant. It has its own prefix cache. The first request on a new installation still needs prefill.
+
+I compared the two layouts on a recall task with 260,351 cached tokens, then reversed the order. Three replies took 76.90 and 115.21 seconds with the standard layout, compared with 117.46 and 159.56 seconds with the packed layout. All four runs matched on replies and verification cycles. Each run crossed the soft memory threshold. I would use this option for short recall replies near the context limit. Two pairs under pressure cannot establish a general speed advantage.
+
+## What greedy verification matched
+
+I compared R9 with the same ordered verifier limited to one token at a time, with the assistant loaded and prompt copies disabled. All 4,513 Python and 3,742 prose token choices matched over six short fixed-history turns. A separate unassisted oMLX run with the assistant unloaded gave different complete replies on all six requests. Matrix shapes and reduction order can affect near ties. The allocation comparisons below use R9 as the reference.
+
 ## Why I kept R9
 
 The greedy path on the tested M6 uses reversible layouts for the target and draft projections. It charges for another projection tile at row nine and accounts for extra attention work as the context grows. The draft automatically selects a smaller vocabulary when eligible. Q24 scores all 202,048 tokens. The model files stay unchanged. [Model settings](model_settings.json) enable the 8-bit affine KV cache, 1,024-token draft window and on-demand vision encoder. The scheduler starts with 2,048-token prefill chunks and can shrink them under pressure.
@@ -79,4 +98,10 @@ I published the [paired results](comparison.json) and the [six experimental patc
 
 [R9](r9.patch) includes the ordered verification work in [oMLX #7199](https://github.com/jundot/omlx/pull/7199) and [#7200](https://github.com/jundot/omlx/pull/7200), plus the M6 layouts and scheduling changes. The [long patch](long.patch) adds the cleanup step. The custom layout requires an Apple Paravirtual device with `air64_v27`, 24 GiB, the tested SIMD lane mapping and no NAX path. A physical Mac takes a different path. These numbers only describe the virtual M6.
 
-Run `~/glimmer15-q24/venv/bin/python -m unittest discover -s q24` for local recipe tests. For an oMLX development checkout at the matching base, apply `r9.patch`, then `long.patch` only for the long build. Apply `tests.patch` plus either `tests-r9.patch` or `tests-long.patch`. Use the upstream test environment for those tests. See the [license note](../LICENSE-NOTE.md).
+Run `~/glimmer15-q24/venv/bin/python -m unittest discover -s q24` for local recipe tests. On a development checkout at the matching oMLX base, apply the runtime patches in order. Add the matching test patches and use the upstream test environment. The [license note](../LICENSE-NOTE.md) covers the engine, wheels and models.
+
+| Build | Runtime patches | Test patches |
+|---|---|---|
+| R9 | `r9.patch` | `tests.patch`, `tests-r9.patch` |
+| Long | `r9.patch`, `long.patch` | `tests.patch`, `tests-long.patch` |
+| Standard target | `r9.patch`, `long.patch`, [standard.patch](standard.patch) | `tests.patch`, `tests-standard.patch` |

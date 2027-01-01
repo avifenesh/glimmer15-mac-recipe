@@ -17,6 +17,16 @@
       "long.patch"
     ]
   },
+  "standard": {
+    "base": "5883092a15e1fe3350fd14203a86d7b0daf5e2a9",
+    "archive": "7a787a5e6b38868fcfadc3492b6f9e64843b9f80fdee3c42848613397d0766c5",
+    "tree": "7f08f41f11b6a629e6634e598e9971e173e9dbd7afea00f7d5005c838dd81612",
+    "patches": [
+      "r9.patch",
+      "long.patch",
+      "standard.patch"
+    ]
+  },
   "models": {
     "models/glimmer15": {
       "repo": "Avifenesh/Muse-Glimmer-1.5-30B-oQ4e-24GB-MLX",
