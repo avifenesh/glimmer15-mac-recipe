@@ -1,0 +1,663 @@
+{
+  "machine": "Apple M6 (Virtual), Apple Paravirtual device",
+  "memory_gib": 24,
+  "macos": "26.6.2",
+  "mlx": "0.33.0",
+  "wired_limit_mib": 20480,
+  "ssd_cache_gib": 25,
+  "clients": 1,
+  "warmup_requests": 1,
+  "measured_turns": 3,
+  "temperature": 0,
+  "reasoning": "low",
+  "template_date": "2026-12-24",
+  "client_token_limit": null,
+  "timing": "Decode takes completion tokens minus one per turn over the time after the first streamed content or reasoning. Wall includes prefill. Rates pool tokens and time within a session. Summary fields are medians across fresh launches except best_decode_tps.",
+  "scope": "R9 controls in the primary row allocation comparison. Each session starts with a fresh cache. Fixed history replays saved responses. Rolling history keeps the current outputs including reasoning.",
+  "workloads": [
+    {
+      "task": "python",
+      "history": "rolling",
+      "input": "short",
+      "launches": 3,
+      "prompt_tokens": [
+        181,
+        1354,
+        3035
+      ],
+      "cached_tokens": [
+        0,
+        1333,
+        3012
+      ],
+      "timed_tokens": [
+        1151,
+        1657,
+        1757
+      ],
+      "best_decode_tps": 33.842857,
+      "median_decode_tps": 33.74297,
+      "median_followup_tps": 33.075199,
+      "median_initial_wait_s": 4.313961,
+      "median_wall_s": 143.379199,
+      "runs": [
+        {
+          "decode_tps": 33.74297,
+          "followup_tps": 33.075199,
+          "first_s": [
+            4.548298,
+            1.813188,
+            1.730273
+          ],
+          "decode_s": [
+            32.068107,
+            53.039968,
+            50.179365
+          ],
+          "wall_s": 143.379199
+        },
+        {
+          "decode_tps": 33.661266,
+          "followup_tps": 32.965797,
+          "first_s": [
+            4.313961,
+            1.938375,
+            1.69919
+          ],
+          "decode_s": [
+            32.053929,
+            53.682396,
+            49.879488
+          ],
+          "wall_s": 143.56734
+        },
+        {
+          "decode_tps": 33.842857,
+          "followup_tps": 33.201814,
+          "first_s": [
+            4.124894,
+            1.781828,
+            1.65305
+          ],
+          "decode_s": [
+            32.062432,
+            52.982234,
+            49.843472
+          ],
+          "wall_s": 142.447911
+        }
+      ]
+    },
+    {
+      "task": "prose",
+      "history": "rolling",
+      "input": "short",
+      "launches": 3,
+      "prompt_tokens": [
+        162,
+        1011,
+        2317
+      ],
+      "cached_tokens": [
+        0,
+        993,
+        2298
+      ],
+      "timed_tokens": [
+        830,
+        1286,
+        1349
+      ],
+      "best_decode_tps": 18.484579,
+      "median_decode_tps": 18.466374,
+      "median_followup_tps": 18.724754,
+      "median_initial_wait_s": 4.638685,
+      "median_wall_s": 195.573193,
+      "runs": [
+        {
+          "decode_tps": 18.466374,
+          "followup_tps": 18.724754,
+          "first_s": [
+            4.638685,
+            1.544933,
+            1.751227
+          ],
+          "decode_s": [
+            46.915538,
+            72.436689,
+            68.286121
+          ],
+          "wall_s": 195.573193
+        },
+        {
+          "decode_tps": 18.437891,
+          "followup_tps": 18.681953,
+          "first_s": [
+            4.685082,
+            1.536154,
+            1.761138
+          ],
+          "decode_s": [
+            46.883009,
+            72.266716,
+            68.778493
+          ],
+          "wall_s": 195.910592
+        },
+        {
+          "decode_tps": 18.484579,
+          "followup_tps": 18.745189,
+          "first_s": [
+            4.37197,
+            1.547622,
+            1.733207
+          ],
+          "decode_s": [
+            46.884153,
+            72.244354,
+            68.325045
+          ],
+          "wall_s": 195.106352
+        }
+      ]
+    },
+    {
+      "task": "python",
+      "history": "rolling",
+      "input": "33K",
+      "launches": 5,
+      "prompt_tokens": [
+        33081,
+        34058,
+        35631
+      ],
+      "cached_tokens": [
+        0,
+        34037,
+        35608
+      ],
+      "timed_tokens": [
+        955,
+        1549,
+        1743
+      ],
+      "best_decode_tps": 30.333337,
+      "median_decode_tps": 30.299461,
+      "median_followup_tps": 29.490841,
+      "median_initial_wait_s": 410.643952,
+      "median_wall_s": 560.33487,
+      "runs": [
+        {
+          "decode_tps": 30.053817,
+          "followup_tps": 29.488293,
+          "first_s": [
+            410.917747,
+            7.153189,
+            2.229753
+          ],
+          "decode_s": [
+            29.675644,
+            59.203594,
+            52.433929
+          ],
+          "wall_s": 561.613855
+        },
+        {
+          "decode_tps": 30.299461,
+          "followup_tps": 29.502244,
+          "first_s": [
+            410.472242,
+            7.183643,
+            2.196895
+          ],
+          "decode_s": [
+            28.582779,
+            58.912594,
+            52.672137
+          ],
+          "wall_s": 560.020288
+        },
+        {
+          "decode_tps": 30.136346,
+          "followup_tps": 29.490841,
+          "first_s": [
+            410.551341,
+            7.228807,
+            2.174842
+          ],
+          "decode_s": [
+            29.298297,
+            59.192167,
+            52.43571
+          ],
+          "wall_s": 560.881165
+        },
+        {
+          "decode_tps": 30.333337,
+          "followup_tps": 29.498129,
+          "first_s": [
+            410.801414,
+            7.248362,
+            2.274124
+          ],
+          "decode_s": [
+            28.410673,
+            59.093231,
+            52.507066
+          ],
+          "wall_s": 560.33487
+        },
+        {
+          "decode_tps": 30.30652,
+          "followup_tps": 29.424037,
+          "first_s": [
+            410.643952,
+            7.159097,
+            2.205295
+          ],
+          "decode_s": [
+            28.253545,
+            59.227751,
+            52.653566
+          ],
+          "wall_s": 560.143205
+        }
+      ]
+    },
+    {
+      "task": "prose",
+      "history": "rolling",
+      "input": "33K",
+      "launches": 3,
+      "prompt_tokens": [
+        33062,
+        33968,
+        35450
+      ],
+      "cached_tokens": [
+        0,
+        33950,
+        35431
+      ],
+      "timed_tokens": [
+        887,
+        1462,
+        1400
+      ],
+      "best_decode_tps": 15.924644,
+      "median_decode_tps": 15.921379,
+      "median_followup_tps": 16.29539,
+      "median_initial_wait_s": 410.751684,
+      "median_wall_s": 655.706476,
+      "runs": [
+        {
+          "decode_tps": 15.924644,
+          "followup_tps": 16.29539,
+          "first_s": [
+            410.953778,
+            7.122091,
+            2.209324
+          ],
+          "decode_s": [
+            59.788787,
+            93.105991,
+            82.526505
+          ],
+          "wall_s": 655.706476
+        },
+        {
+          "decode_tps": 15.921379,
+          "followup_tps": 16.316111,
+          "first_s": [
+            410.664282,
+            7.138226,
+            2.287417
+          ],
+          "decode_s": [
+            60.060109,
+            93.097673,
+            82.311769
+          ],
+          "wall_s": 655.559476
+        },
+        {
+          "decode_tps": 15.89775,
+          "followup_tps": 16.237804,
+          "first_s": [
+            410.751684,
+            7.184451,
+            2.1765
+          ],
+          "decode_s": [
+            59.564178,
+            93.239718,
+            83.01564
+          ],
+          "wall_s": 655.932171
+        }
+      ]
+    },
+    {
+      "task": "python",
+      "history": "fixed",
+      "input": "short",
+      "launches": 3,
+      "prompt_tokens": [
+        181,
+        1451,
+        2885
+      ],
+      "cached_tokens": [
+        0,
+        179,
+        1449
+      ],
+      "timed_tokens": [
+        1151,
+        1532,
+        1830
+      ],
+      "best_decode_tps": 33.815219,
+      "median_decode_tps": 33.782294,
+      "median_followup_tps": 33.111954,
+      "median_initial_wait_s": 4.15829,
+      "median_wall_s": 177.599433,
+      "runs": [
+        {
+          "decode_tps": 33.815219,
+          "followup_tps": 33.332391,
+          "first_s": [
+            3.675103,
+            17.387665,
+            19.893195
+          ],
+          "decode_s": [
+            32.597763,
+            50.411411,
+            50.451441
+          ],
+          "wall_s": 174.41658
+        },
+        {
+          "decode_tps": 33.687392,
+          "followup_tps": 32.996627,
+          "first_s": [
+            4.15829,
+            18.403911,
+            21.070196
+          ],
+          "decode_s": [
+            32.077832,
+            51.286097,
+            50.603106
+          ],
+          "wall_s": 177.599433
+        },
+        {
+          "decode_tps": 33.782294,
+          "followup_tps": 33.111954,
+          "first_s": [
+            4.284735,
+            22.684869,
+            21.618737
+          ],
+          "decode_s": [
+            32.056366,
+            50.954498,
+            50.579829
+          ],
+          "wall_s": 182.179033
+        }
+      ]
+    },
+    {
+      "task": "prose",
+      "history": "fixed",
+      "input": "short",
+      "launches": 3,
+      "prompt_tokens": [
+        162,
+        1107,
+        2676
+      ],
+      "cached_tokens": [
+        0,
+        160,
+        1105
+      ],
+      "timed_tokens": [
+        830,
+        1613,
+        1299
+      ],
+      "best_decode_tps": 17.939563,
+      "median_decode_tps": 17.897745,
+      "median_followup_tps": 17.962716,
+      "median_initial_wait_s": 4.501297,
+      "median_wall_s": 251.942839,
+      "runs": [
+        {
+          "decode_tps": 17.776482,
+          "followup_tps": 17.873458,
+          "first_s": [
+            4.127713,
+            14.322931,
+            22.2342
+          ],
+          "decode_s": [
+            47.579696,
+            95.849855,
+            67.073294
+          ],
+          "wall_s": 251.187688
+        },
+        {
+          "decode_tps": 17.939563,
+          "followup_tps": 18.01068,
+          "first_s": [
+            4.501297,
+            15.091309,
+            23.760984
+          ],
+          "decode_s": [
+            46.907399,
+            93.925308,
+            67.756542
+          ],
+          "wall_s": 251.942839
+        },
+        {
+          "decode_tps": 17.897745,
+          "followup_tps": 17.962716,
+          "first_s": [
+            5.125443,
+            19.708281,
+            23.059691
+          ],
+          "decode_s": [
+            46.963049,
+            94.302212,
+            67.811354
+          ],
+          "wall_s": 256.970031
+        }
+      ]
+    },
+    {
+      "task": "python",
+      "history": "fixed",
+      "input": "33K",
+      "launches": 5,
+      "prompt_tokens": [
+        33081,
+        34036,
+        35381
+      ],
+      "cached_tokens": [
+        0,
+        33079,
+        34034
+      ],
+      "timed_tokens": [
+        955,
+        1385,
+        1769
+      ],
+      "best_decode_tps": 29.798751,
+      "median_decode_tps": 29.627237,
+      "median_followup_tps": 28.608213,
+      "median_initial_wait_s": 410.770574,
+      "median_wall_s": 599.223683,
+      "runs": [
+        {
+          "decode_tps": 29.751133,
+          "followup_tps": 28.757679,
+          "first_s": [
+            409.809724,
+            20.085359,
+            24.244166
+          ],
+          "decode_s": [
+            28.43733,
+            57.505807,
+            52.169249
+          ],
+          "wall_s": 592.251635
+        },
+        {
+          "decode_tps": 29.798751,
+          "followup_tps": 28.608213,
+          "first_s": [
+            410.495904,
+            20.652675,
+            28.379465
+          ],
+          "decode_s": [
+            27.643627,
+            57.667791,
+            52.580269
+          ],
+          "wall_s": 597.419731
+        },
+        {
+          "decode_tps": 29.436606,
+          "followup_tps": 28.340446,
+          "first_s": [
+            410.813135,
+            24.894465,
+            28.494985
+          ],
+          "decode_s": [
+            28.298398,
+            58.243662,
+            53.046046
+          ],
+          "wall_s": 603.790692
+        },
+        {
+          "decode_tps": 29.627237,
+          "followup_tps": 28.56742,
+          "first_s": [
+            410.944551,
+            21.128632,
+            28.488494
+          ],
+          "decode_s": [
+            28.284459,
+            57.625038,
+            52.780453
+          ],
+          "wall_s": 599.251627
+        },
+        {
+          "decode_tps": 29.413058,
+          "followup_tps": 28.618096,
+          "first_s": [
+            410.770574,
+            20.500526,
+            28.252725
+          ],
+          "decode_s": [
+            29.489869,
+            57.647804,
+            52.562184
+          ],
+          "wall_s": 599.223683
+        }
+      ]
+    },
+    {
+      "task": "prose",
+      "history": "fixed",
+      "input": "33K",
+      "launches": 3,
+      "prompt_tokens": [
+        33062,
+        34150,
+        35822
+      ],
+      "cached_tokens": [
+        0,
+        33060,
+        34148
+      ],
+      "timed_tokens": [
+        887,
+        1560,
+        1277
+      ],
+      "best_decode_tps": 15.904259,
+      "median_decode_tps": 15.870466,
+      "median_followup_tps": 16.209777,
+      "median_initial_wait_s": 410.621321,
+      "median_wall_s": 694.614593,
+      "runs": [
+        {
+          "decode_tps": 15.904259,
+          "followup_tps": 16.266929,
+          "first_s": [
+            410.581288,
+            22.360354,
+            26.711983
+          ],
+          "decode_s": [
+            59.748191,
+            102.216875,
+            72.186048
+          ],
+          "wall_s": 693.804739
+        },
+        {
+          "decode_tps": 15.828177,
+          "followup_tps": 16.209777,
+          "first_s": [
+            410.621321,
+            22.657963,
+            27.091111
+          ],
+          "decode_s": [
+            60.258782,
+            102.233375,
+            72.784458
+          ],
+          "wall_s": 695.647009
+        },
+        {
+          "decode_tps": 15.870466,
+          "followup_tps": 16.201464,
+          "first_s": [
+            410.682806,
+            22.379689,
+            26.902403
+          ],
+          "decode_s": [
+            59.542065,
+            102.207832,
+            72.899798
+          ],
+          "wall_s": 694.614593
+        }
+      ]
+    }
+  ]
+}

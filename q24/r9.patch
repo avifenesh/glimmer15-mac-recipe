@@ -1,0 +1,3673 @@
+diff --git a/omlx/admin/routes.py b/omlx/admin/routes.py
+index 133a38edf..05a11db41 100644
+--- a/omlx/admin/routes.py
++++ b/omlx/admin/routes.py
+@@ -578,6 +578,7 @@ class ModelSettingsRequest(BaseModel):
+     # Security: per-model opt-in for trust_remote_code (issue #926)
+     trust_remote_code: bool | None = None
+     skip_vision_encoder: bool | None = None
++    vision_encoder_on_demand: bool | None = None
+     embedding_audio_enabled: bool | None = None
+     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+     embedding_query_prompt: str | None = None
+@@ -3866,6 +3867,10 @@ async def update_model_settings(
+         current_settings.trust_remote_code = bool(request.trust_remote_code)
+     if "skip_vision_encoder" in sent:
+         current_settings.skip_vision_encoder = bool(request.skip_vision_encoder)
++    if "vision_encoder_on_demand" in sent:
++        current_settings.vision_encoder_on_demand = bool(
++            request.vision_encoder_on_demand
++        )
+     if "embedding_audio_enabled" in sent:
+         current_settings.embedding_audio_enabled = bool(
+             request.embedding_audio_enabled
+diff --git a/omlx/affine4.py b/omlx/affine4.py
+index b3766d35b..57b2eb85c 100644
+--- a/omlx/affine4.py
++++ b/omlx/affine4.py
+@@ -61,6 +61,18 @@ _FUSED_QUANTIZE_LAUNCHABLE = {}
+ _DEQUANTIZE_LAUNCHABLE = {}
+
+
++def _unpacked_kv_elements(rows, tokens, kv_heads, key_dim, value_dim):
++    """FP32 elements live together when native attention is unavailable."""
++    per_head = tokens * (key_dim + value_dim)
++    full = kv_heads * per_head
++    # MLX's affine unpack requires a complete group of 32 channels.
++    if rows > 4 or key_dim % 32 or value_dim % 32:
++        return full
++    # A short tail can work one GQA group at a time. Keep the bound
++    # monotone when the number of complete heads per pass changes.
++    return min(full, max(_MAX_SCORE_ELEMENTS, per_head))
++
++
+ @cache
+ def _dequantize_rotated_kernel(bits: int = _BITS):
+     if not (hasattr(mx, "metal") and mx.metal.is_available()):
+@@ -234,6 +246,24 @@ class Affine4Codec:
+                 if is_command_buffer_error(error):
+                     raise
+                 _DEQUANTIZE_LAUNCHABLE[signature] = False
++        if mx.default_device() == mx.gpu and self.dim % 32 == 0 and state.norms.size:
++            # Flipping the sign bit offsets each signed code by the midpoint.
++            # MLX can subtract it during unpack, without a full array of codes.
++            midpoints = 0x88888888 if self.bits == 4 else 0x80808080
++            scales = mx.broadcast_to(
++                state.norms.astype(mx.float32)[..., None],
++                (*state.norms.shape, self.dim // 32),
++            )
++            output = mx.dequantize(
++                state.indices ^ mx.array(midpoints, mx.uint32),
++                scales,
++                self.minimum_code * scales,
++                group_size=32,
++                bits=self.bits,
++            ).astype(dtype)
++            if output.nbytes > _MAX_LAZY_UNPACKED_BYTES:
++                mx.eval(output)
++            return output
+         return (self._codes(state) * state.norms.astype(mx.float32)[..., None]).astype(
+             dtype
+         )
+@@ -449,9 +479,12 @@ METAL_FUNC void affine_attention_impl(
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+     float local_scale = 0.0f;
+-    for (int t = tile_begin * BK + int(tid); t < min(tokens, tile_end * BK);
+-         t += 32 * Warps)
+-        local_scale = max(local_scale, float(value_scales[t * value_scale_stride]));
++    // Unseen values must not change the rounding of visible probabilities.
++    for (int t = max(valid_start, tile_begin * BK) + int(tid);
++         t < min(valid_end, tile_end * BK); t += 32 * Warps) {
++        if (!((uint(hidden) >> min(valid_end - 1 - t, 31)) & 1u))
++            local_scale = max(local_scale, float(value_scales[t * value_scale_stride]));
++    }
+     local_scale = simd_max(local_scale);
+     if (tid % 32 == 0) value_scale_max[sg] = local_scale;
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+@@ -761,7 +794,9 @@ _MPP_ROWS_SOURCE = r"""
+     int valid_start = int(valid_starts[batch]);
+     int valid_end = int(valid_ends[batch]);
+     int ntiles = (tokens + BK - 1) / BK;
+-    int tiles_per_block = (ntiles + blocks - 1) / blocks;
++    int tiles_per_block = params[4] ? int(params[4]) : (ntiles + blocks - 1) / blocks;
++    const int cut = int(params[5]);
++    const int shift = batch * int(params[6]);
+     int tile_begin = block * tiles_per_block;
+     int tile_end = min(ntiles, tile_begin + tiles_per_block);
+
+@@ -780,12 +815,12 @@ _MPP_ROWS_SOURCE = r"""
+     KVTensor k_tensor(
+         reinterpret_cast<device KVStorage*>((device uchar*)(keys +
+             bank * int(keys_strides[0]) + kv_head * int(keys_strides[1]))),
+-        dextents<int, 2>{Dim, tokens},
++        dextents<int, 2>{Dim, int(params[7])},
+         array<int, 2>{1, int(keys_strides[2]) * ValuesPerWord});
+     KVTensor v_tensor(
+         reinterpret_cast<device KVStorage*>((device uchar*)(values +
+             bank * int(values_strides[0]) + kv_head * int(values_strides[1]))),
+-        dextents<int, 2>{Dim, tokens},
++        dextents<int, 2>{Dim, int(params[7])},
+         array<int, 2>{1, int(values_strides[2]) * ValuesPerWord});
+
+     threadgroup half q_tile[16 * Dim];
+@@ -876,8 +911,12 @@ _MPP_ROWS_SOURCE = r"""
+
+     // The partition's largest value scale keeps the FP16 probabilities <= 1.
+     float block_scale = 0.0f;
+-    for (int t = tile_begin * BK + int(lane); t < min(tokens, tile_end * BK); t += 32)
+-        block_scale = max(block_scale, float(value_scale[t * value_scale_stride]));
++    // Unseen values must not change the rounding of visible probabilities.
++    for (int t = max(valid_start, tile_begin * BK) + int(lane);
++         t < min(valid_end, tile_end * BK); t += 32) {
++        if (!((unread >> min(valid_end - 1 - t, 31)) & 1u))
++            block_scale = max(block_scale, float(value_scale[(t + (t >= cut ? shift : 0)) * value_scale_stride]));
++    }
+     block_scale = simd_max(block_scale);
+     block_scale = block_scale > 0.0f ? block_scale : 1.0f;
+
+@@ -888,8 +927,9 @@ _MPP_ROWS_SOURCE = r"""
+         if (token + BK <= valid_start || token >= valid_end)
+             continue;
+
++        const int offset = token >= cut ? shift : 0;
+         STile s_ct;
+-        auto k_slice = k_tensor.template slice<Dim, BK>(0, token);
++        auto k_slice = k_tensor.template slice<Dim, BK>(0, token + offset);
+         qk_op.run(q_slice, k_slice, s_ct);
+         float s[2][Slots];
+         #pragma clang loop unroll(full)
+@@ -904,8 +944,8 @@ _MPP_ROWS_SOURCE = r"""
+             #pragma clang loop unroll(full)
+             for (short k = 0; k < Slots; ++k) {
+                 int t = token + (k / 4) * 16 + fn + k % 4;
+-                float ks = float(key_scale[t * key_scale_stride]);
+-                value_gain[k] = float(value_scale[t * value_scale_stride]) / block_scale;
++                float ks = float(key_scale[(t + offset) * key_scale_stride]);
++                value_gain[k] = float(value_scale[(t + offset) * value_scale_stride]) / block_scale;
+                 #pragma clang loop unroll(full)
+                 for (short i = 0; i < 2; ++i) {
+                     s[i][k] *= gain[i] * ks;
+@@ -917,9 +957,9 @@ _MPP_ROWS_SOURCE = r"""
+             for (short k = 0; k < Slots; ++k) {
+                 int t = token + (k / 4) * 16 + fn + k % 4;
+                 int stored = min(t, tokens - 1);
+-                float ks = float(key_scale[stored * key_scale_stride]);
++                float ks = float(key_scale[(stored + offset) * key_scale_stride]);
+                 value_gain[k] =
+-                    float(value_scale[stored * value_scale_stride]) / block_scale;
++                    float(value_scale[(stored + offset) * value_scale_stride]) / block_scale;
+                 #pragma clang loop unroll(full)
+                 for (short i = 0; i < 2; ++i) {
+                     bool on = live[i] && t >= valid_start && t < row_end[i] &&
+@@ -963,7 +1003,7 @@ _MPP_ROWS_SOURCE = r"""
+                 auto at = o_ct.get_multidimensional_index(e);
+                 o_ct[e] = o[d * OCap + e] * factor[at[1] >> 3];
+             }
+-            auto v_slice = v_tensor.template slice<PD, BK>(PD * d, token);
++            auto v_slice = v_tensor.template slice<PD, BK>(PD * d, token + offset);
+             pv_op.run(p_slice, v_slice, o_ct);
+             #pragma clang loop unroll(full)
+             for (short e = 0; e < OCap; ++e) o[d * OCap + e] = o_ct[e];
+@@ -1064,6 +1104,9 @@ _SIMD_ATTENTION_SOURCE = r"""
+     const int block = int(group.z);
+     const int tokens = int(params[0]);
+     const int blocks = int(params[1]) / SimdGroups;
++    const int cut = int(params[5]);
++    const int shift = batch * int(params[6]);
++    const bool direct = bool(params[8]);
+     // Scores use log2 units. The partial maxima return to natural units.
+     const float qgain = as_type<float>(params[2]) * 1.4426950408889634f;
+     const bool causal = bool(params[3]);
+@@ -1137,7 +1180,8 @@ _SIMD_ATTENTION_SOURCE = r"""
+     float l[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
+
+     const int ntiles = (tokens + BT - 1) / BT;
+-    const int tiles_per_block = (ntiles + blocks - 1) / blocks;
++    // Two simdgroups partition the same 1024 keys, independently of live rows.
++    const int tiles_per_block = params[4] ? 2 * int(params[4]) : (ntiles + blocks - 1) / blocks;
+     const int tile_begin = block * tiles_per_block;
+     const int tile_end = min(ntiles, tile_begin + tiles_per_block);
+     for (int tile = tile_begin + int(sg); tile < tile_end; tile += SimdGroups) {
+@@ -1152,6 +1196,8 @@ _SIMD_ATTENTION_SOURCE = r"""
+         #pragma clang loop unroll(full)
+         for (short tf = 0; tf < TokFrags; ++tf) {
+             int t = min(t0 + 8 * tf + fm, tokens - 1);
++            if (t >= cut)
++                t = direct ? path_columns[shift + t - cut] : t + shift;
+             auto kr = kbase + long(t) * kstride;
+             kw[tf][0] = load4(kr, fn >> 1, keys_strides[3]);
+             kw[tf][1] = load4(kr, (fn >> 1) + 4, keys_strides[3]);
+@@ -1245,6 +1291,10 @@ _SIMD_ATTENTION_SOURCE = r"""
+         for (short tf = 0; tf < TokFrags; ++tf) {
+             int ta = min(t0 + 8 * tf + fn, tokens - 1);
+             int tb = min(t0 + 8 * tf + fn + 1, tokens - 1);
++            if (ta >= cut)
++                ta = direct ? path_columns[shift + ta - cut] : ta + shift;
++            if (tb >= cut)
++                tb = direct ? path_columns[shift + tb - cut] : tb + shift;
+             uint4 va = load4(vbase + long(ta) * vstride, fm, values_strides[3]);
+             uint4 vb = load4(vbase + long(tb) * vstride, fm, values_strides[3]);
+             #pragma clang loop unroll(full)
+@@ -1335,7 +1385,7 @@ def _mpp_attention_kernel(
+             "hidden",
+             "mask",
+             "params",
+-        ],
++        ] + (["path_columns"] if simd else []),
+         output_names=["partials", "sums", "maxs"],
+         header=_SIMD_HEADER if simd else _MPP_HEADER,
+         source=_SIMD_ATTENTION_SOURCE if simd else source,
+@@ -1404,7 +1454,7 @@ def _rows_lanes_as_assumed(dim: int, bits: int) -> bool:
+                 mx.zeros((1,), dtype=mx.int32),
+                 mx.zeros((1,), dtype=mx.int32),
+                 mx.ones((1, 1, 1, 64), dtype=mx.bool_),
+-                mx.array([64, 1, 0, 0], dtype=mx.uint32),
++                mx.array([64, 1, 0, 0, 0, 0, 0, 64], dtype=mx.uint32),
+             ],
+             template=[
+                 ("Dim", dim),
+@@ -1473,10 +1523,12 @@ def _native_attention(
+     scale: float,
+     mask,
+     sinks: mx.array | None = None,
++    ordered: tuple[int, int, int] | None = None,
+     rows_kernel: bool | None = None,
+     spans: mx.array | None = None,
+     *,
+     simd: bool = False,
++    path_columns: mx.array | None = None,
+ ) -> mx.array | None:
+     if (
+         mx.default_device() != mx.gpu
+@@ -1541,11 +1593,12 @@ def _native_attention(
+         return None
+     chunks = (total_rows + group - 1) // group
+     padded_rows = _padded_rows(group)
+-    tokens = _state_length(keys_state)
++    physical = _state_length(keys_state)
++    tokens, cut, stride = ordered or (physical, 0, 0)
+     if (
+-        tokens < _MIN_NATIVE_TOKENS
++        (tokens < _MIN_NATIVE_TOKENS and not ordered)
+         or keys_state.indices.nbytes <= 4096
+-        or _state_length(values_state) != tokens
++        or _state_length(values_state) != physical
+     ):
+         return None
+
+@@ -1592,8 +1645,8 @@ def _native_attention(
+                 scale,
+                 "causal" if causal else mask if has_mask else None,
+                 sinks,
+-                choice,
+-                spans,
++                rows_kernel=choice,
++                spans=spans,
+             )
+             for choice in (True, False)
+         )
+@@ -1612,6 +1665,9 @@ def _native_attention(
+     else:
+         blocks = _attention_blocks(tokens, kv_heads, dim)
+     partition_tiles = ((tokens + 63) // 64 + blocks - 1) // blocks
++    if ordered:
++        blocks = ((tokens + 1023) // 1024) * (2 if simd else 1)
++        partition_tiles = ((tokens + 63) // 64 + blocks - 1) // blocks
+     # Normalized probabilities are <= 1. Keep FP16 partials only when the
+     # signed-code bound leaves headroom below 65,504.
+     max_code = -cache.value_codec.minimum_code
+@@ -1619,7 +1675,18 @@ def _native_attention(
+         mx.float16 if partition_tiles * 64 * max_code <= 49_152 else mx.float32
+     )
+     params = mx.array(
+-        [tokens, blocks, _float_bits(float(scale)), int(causal)], dtype=mx.uint32
++        [
++            tokens,
++            blocks,
++            _float_bits(float(scale)),
++            int(causal),
++            16 if ordered else 0,
++            cut,
++            stride,
++            physical,
++            int(path_columns is not None),
++        ],
++        dtype=mx.uint32,
+     )
+     grouped = queries.reshape(batch, kv_heads, repeats, query_length, dim)
+     rotated = cache.key_codec.prepare_queries(grouped)
+@@ -1672,7 +1739,7 @@ def _native_attention(
+                 hidden,
+                 mx.broadcast_to(mask, (batch, query_heads, query_length, tokens)),
+                 params,
+-            ],
++            ] + ([path_columns if path_columns is not None else hidden] if simd else []),
+             template=[
+                 ("Dim", dim),
+                 ("Repeats", repeats),
+@@ -2093,9 +2160,12 @@ class Affine4KVCache(TurboQuantKVCache):
+             )
+         return query_dim == value_dim and query_dim in (64, 72, 80, 96, 128, 192, 256)
+
+-    def _portable_attention(self, queries, keys, values, scale, mask, sinks):
++    def _portable_attention(
++        self, queries, keys, values, scale, mask, sinks, *, score_heads=None
++    ):
+         batch, heads, query_length, _ = queries.shape
+         tokens = keys.shape[-2]
++        heads = score_heads or heads
+         step = max(1, _MAX_SCORE_ELEMENTS // max(1, batch * heads * tokens))
+         sinks = None if sinks is None else sinks.astype(queries.dtype)
+         if query_length <= step:
+@@ -2132,6 +2202,73 @@ class Affine4KVCache(TurboQuantKVCache):
+             outputs.append(output)
+         return mx.concatenate(outputs, axis=-2)
+
++    def _attention_by_head(self, queries, keys, values, scale, mask, sinks, step):
++        heads = keys.norms.shape[-2]
++        query_heads = queries.shape[1]
++        # Validate before slicing. Otherwise an extra head or sink is lost and
++        # the individual SDPA calls can each see a valid but incomplete group.
++        if query_heads % heads or values.norms.shape[-2] != heads:
++            raise ValueError("Incompatible query and KV head counts")
++        if sinks is not None and sinks.shape != (query_heads,):
++            raise ValueError("Expected one attention sink per query head")
++        if (
++            isinstance(mask, mx.array)
++            and mask.ndim >= 3
++            and mask.shape[-3] not in (1, query_heads)
++        ):
++            raise ValueError("Attention mask does not broadcast to the query heads")
++        repeats = query_heads // heads
++        rotated = self.key_codec.prepare_queries(queries)
++        pieces = []
++        # MLX can use a different reduction for a single KV head. For two
++        # heads, keep the original split kernel using a zero-stride KV view.
++        mirror = (
++            mx.default_device() == mx.gpu
++            and queries.shape[0] == 1
++            and heads == 2
++            and sinks is None
++            and not isinstance(mask, mx.array)
++            and not isinstance(self, BatchAffine4KVCache)
++            and query_heads * queries.shape[2] * _state_length(keys)
++            <= _MAX_SCORE_ELEMENTS
++        )
++
++        def unpack(codec, state, group):
++            packed = TurboQuantMSEState(state.norms[:, group], state.indices[:, group])
++            data = codec.dequantize_rotated(packed)
++            if mirror:
++                return mx.broadcast_to(data, (1, heads, *data.shape[2:]))
++            return data
++
++        for start in range(0, heads, step):
++            end = min(start + step, heads)
++            group = slice(start, end)
++            rows = slice(start * repeats, end * repeats)
++            group_mask = mask
++            if isinstance(mask, mx.array) and mask.ndim >= 3 and mask.shape[-3] > 1:
++                group_mask = mask[..., rows, :, :]
++            part = self._portable_attention(
++                rotated if mirror else rotated[:, rows],
++                unpack(self.key_codec, keys, group),
++                unpack(self.value_codec, values, group),
++                scale,
++                group_mask,
++                None if sinks is None else sinks[rows],
++                score_heads=query_heads,
++            )
++            if mirror:
++                part = part[:, rows]
++            # Retire this group's unpacked K/V before constructing the next.
++            mx.eval(part)
++            if mx.default_device() == mx.gpu:
++                # Metal retains input buffers through the completion handlers.
++                # A ready output alone does not bound the live working set.
++                mx.synchronize()
++            pieces.append(mx.array(part))
++        return self.value_codec._rotate_inverse(mx.concatenate(pieces, axis=1)).astype(
++            queries.dtype
++        )
++
+     def attention(
+         self,
+         queries,
+@@ -2140,6 +2277,8 @@ class Affine4KVCache(TurboQuantKVCache):
+         scale=1,
+         mask=None,
+         sinks=None,
++        *,
++        rows_kernel=None,
+     ):
+         if keys_state is None or values_state is None:
+             keys_state, values_state = self.state
+@@ -2156,7 +2295,14 @@ class Affine4KVCache(TurboQuantKVCache):
+         if self.key_codec is None or self.value_codec is None:
+             self.rebuild_codecs(keys_state, values_state)
+         output = _native_attention(
+-            self, queries, keys_state, values_state, scale, mask, sinks
++            self,
++            queries,
++            keys_state,
++            values_state,
++            scale,
++            mask,
++            sinks,
++            rows_kernel=rows_kernel,
+         )
+         if output is None:
+             output = _native_attention(
+@@ -2220,6 +2366,22 @@ class Affine4KVCache(TurboQuantKVCache):
+             output = mx.array(output)
+             mx.eval(output)
+             return output
++        heads = keys_state.norms.shape[-2]
++        tokens = _state_length(keys_state)
++        width = self.key_codec.dim + self.value_codec.dim
++        limit = _unpacked_kv_elements(
++            queries.shape[-2], tokens, heads, self.key_codec.dim, self.value_codec.dim
++        )
++        if heads * tokens * width > limit:
++            return self._attention_by_head(
++                queries,
++                keys_state,
++                values_state,
++                scale,
++                mask,
++                sinks,
++                limit // (tokens * width),
++            )
+         rotated_keys = self.key_codec.dequantize_rotated(keys_state)
+         rotated_values = self.value_codec.dequantize_rotated(values_state)
+         rotated_output = self._portable_attention(
+@@ -2284,6 +2446,50 @@ class Affine4KVCache(TurboQuantKVCache):
+             path.close_up(self.offset, *self.keys, *self.values)
+         self.offset += kept[0]
+
++    def takes_simd_path(self) -> bool:
++        return (
++            _takes_simd(self)
++            and isinstance(self.value_codec, Affine8Codec)
++            and self.value_codec.dim == 128
++        )
++
++    def attend_path(self, queries, keys, values, scale, spans, layout) -> mx.array:
++        """Read one contiguous ancestor path per query in an ordered verify."""
++        cols, ordered_spans, ordered = layout.view(self._ends()[0], None)
++        portable = not is_nax_available()
++        k, v = self._unwrap(keys), self._unwrap(values)
++        active = layout.live if portable else layout.total
++        # Small inline Metal buffers still need the padded tile from banks().
++        direct = portable and ordered[0] >= 64
++        if not direct:
++            k, v = (
++                TurboQuantMSEState(
++                    layout.banks(bank.norms, cols, ordered[1]),
++                    layout.banks(bank.indices, cols, ordered[1]),
++                )
++                for bank in (k, v)
++            )
++        output = _native_attention(
++            self,
++            queries[:active],
++            k,
++            v,
++            scale,
++            None,
++            spans=ordered_spans[:active],
++            rows_kernel=not portable,
++            ordered=ordered,
++            simd=portable,
++            path_columns=cols if direct else None,
++        )
++        if portable and output is None:
++            raise RuntimeError("The affine8 kernel failed on an ordered simdgroup path")
++        if active < layout.total:
++            return mx.pad(output, [(0, layout.total - active), (0, 0), (0, 0), (0, 0)])
++        if output is not None:
++            return output
++        return self.attend_rows(queries, keys, values, scale, spans, layout)
++
+     def attend_rows(self, queries, keys, values, scale, spans, layout) -> mx.array:
+         """Attend ``(rows, heads, 1, width)`` queries of a packed step to their spans."""
+         args = (self, queries, self._unwrap(keys), self._unwrap(values), scale, None)
+diff --git a/omlx/cache/boundary_snapshot_store.py b/omlx/cache/boundary_snapshot_store.py
+index 48927cf07..30287cb3a 100644
+--- a/omlx/cache/boundary_snapshot_store.py
++++ b/omlx/cache/boundary_snapshot_store.py
+@@ -601,6 +601,31 @@ class BoundarySnapshotSSDStore:
+             )
+             return None
+
++    def discard(self, request_id: str, token_count: int) -> None:
++        """Delete one staged snapshot that its request has finished reading.
++
++        A snapshot whose write is still in flight stays for cleanup_request.
++        """
++        file_path = self._file_path(request_id, token_count)
++        with self._pending_lock:
++            if (request_id, token_count) in self._pending_writes:
++                return
++        if not self._is_safe_snapshot_path(file_path):
++            return
++        try:
++            file_path.unlink(missing_ok=True)
++        except OSError as exc:
++            # The prefix block is already stored. Continue the chain and
++            # let cleanup_request remove this file after the store finishes.
++            logger.debug(
++                "Deferring boundary snapshot cleanup for %s/%d: %s",
++                request_id,
++                token_count,
++                exc,
++            )
++            return
++        self._drop_registry_entry(request_id, token_count)
++
+     @property
+     def pending_bytes(self) -> int:
+         with self._pending_lock:
+@@ -1416,13 +1441,17 @@ class BoundarySnapshotSSDStore:
+
+         # macOS: freed malloc pages stay in phys_footprint, unmapped pages do not.
+         size = max(1, sum(arr.nbytes for arr in arrays.values()))
+-        buffer = memoryview(mmap.mmap(-1, size, access=mmap.ACCESS_COPY))
++        try:
++            buffer = memoryview(mmap.mmap(-1, size, access=mmap.ACCESS_COPY))
++        except (OSError, OverflowError, ValueError, MemoryError):
++            logger.debug("Snapshot mapping unavailable, copying to bytes")
++            buffer = None
+         offset = 0
+         tensors_raw = {}
+         for name, arr in arrays.items():
+             end = offset + arr.nbytes
+             tensors_raw[name] = _extract_tensor_bytes(
+-                arr, destination=buffer[offset:end]
++                arr, destination=buffer[offset:end] if buffer is not None else None
+             )
+             offset = end
+
+diff --git a/omlx/cache/paged_ssd_cache.py b/omlx/cache/paged_ssd_cache.py
+index 40759dc2e..be9c82ffd 100644
+--- a/omlx/cache/paged_ssd_cache.py
++++ b/omlx/cache/paged_ssd_cache.py
+@@ -450,6 +450,14 @@ def numerics_revision_for_model(model: Any, model_path: str = "") -> str | None:
+         for module in modules
+         if (name := type(module).__module__) in _NUMERICS_REVISIONS
+     }
++    revisions.update(
++        _NUMERICS_REVISIONS[vision]
++        for module in modules
++        if isinstance(
++            vision := getattr(module, "_omlx_deferred_vision_module", None), str
++        )
++        and vision in _NUMERICS_REVISIONS
++    )
+     if yarn := _yarn_revision(modules):
+         revisions.add(yarn)
+     # Set by cast_bf16_params_to_fp16: KV computed before the recast is bf16.
+@@ -1033,6 +1041,7 @@ def _extract_tensor_bytes(
+
+     Args:
+         arr: MLX array to serialize.
++        destination: Optional byte slice with space for exactly this tensor.
+
+     Returns:
+         Tuple of (raw_bytes, safetensors_dtype_string, shape_list).
+@@ -5630,6 +5639,14 @@ class PagedSSDCacheManager(CacheManager):
+         actual size avoids cache oscillation around the configured limit.
+         """
+         effective_max = self._get_effective_max_size()
++        if (
++            self._auto_size or effective_max < self._max_size
++        ) and self._tracked_ssd_size() + estimated_new_size > effective_max:
++            # The disk sample behind this limit can be 30 s old: measure again
++            # before it evicts anything.
++            with self._lock:
++                self._disk_usage_cache = None
++            effective_max = self._get_effective_max_size()
+
+         # Warn when disk pressure shrinks effective limit well below configured
+         # (throttled to once per 60s to avoid log spam)
+diff --git a/omlx/cache/prefix_cache.py b/omlx/cache/prefix_cache.py
+index fb03e9ce3..9f744c3f1 100644
+--- a/omlx/cache/prefix_cache.py
++++ b/omlx/cache/prefix_cache.py
+@@ -1223,6 +1223,8 @@ class BlockAwarePrefixCache(CacheManager):
+                     # A full snapshot can follow an indivisible image prefix.
+                     snapshot_base_tokens = first_boundary
+
++        release_snapshot = getattr(boundary_snapshots, "release", None)
++
+         # Supersede-on-extend tracking (rotating models only, see below).
+         first_new_block_idx: int | None = None
+         tip_block_saved = False
+@@ -1413,6 +1415,8 @@ class BlockAwarePrefixCache(CacheManager):
+                                 self._backfill_checked_hashes.clear()
+                     block_table.block_ids.append(existing_block.block_id)
+                     block_table.num_tokens += len(block_tokens)
++                    if has_boundary_snapshot and callable(release_snapshot):
++                        release_snapshot(global_end)
+                     if is_tail_terminal:
+                         # The tail can age out of the index while still cached.
+                         self.paged_cache.register_tail_block(
+@@ -1699,6 +1703,10 @@ class BlockAwarePrefixCache(CacheManager):
+                                 block_table.num_tokens -= len(block_tokens)
+                                 break
+                         blocks_saved_to_ssd += 1
++                        if snapshot_cache_data is not None and callable(
++                            release_snapshot
++                        ):
++                            release_snapshot(block_boundary_tc)
+                         if is_last_block:
+                             tip_block_saved = True
+                         if is_tail_terminal:
+diff --git a/omlx/custom_kernels/matrix_rows_qmm.py b/omlx/custom_kernels/matrix_rows_qmm.py
+index 9f2f362cd..865e57b61 100644
+--- a/omlx/custom_kernels/matrix_rows_qmm.py
++++ b/omlx/custom_kernels/matrix_rows_qmm.py
+@@ -76,8 +76,12 @@ _SOURCE = """
+     using Wide = simdgroup_matrix<float, 8, 8>;
+     const int M = x_shape[0];
+     const int K = x_shape[1];
++#ifdef OMLX_INDEXED
++    const int N = ids_shape[0];
++#else
+     const int N = codes_shape[0];
+     const int SPAN = K / S;
++#endif
+     const MatrixLane at;
+     const int part = int(simdgroup_index_in_threadgroup);
+     const int lane = int(thread_index_in_simdgroup);
+@@ -85,7 +89,12 @@ _SOURCE = """
+     Wide acc[C * TILES];
+     OMLX_UNROLL
+     for (int i = 0; i < C * TILES; ++i) acc[i] = Wide(0.0f);
++#ifdef OMLX_INDEXED
++    // Match MLX's 128-wide stripes for the draft projection.
++    for (int k = part * 128; k < K; k += 128 * S) {
++#else
+     for (int k = part * SPAN; k < (part + 1) * SPAN; k += 128) {
++#endif
+         vec<T, 8> xs[TILES][2][2];
+         WeightSpan<T, BITS> w[C];
+         OMLX_UNROLL
+@@ -95,7 +104,11 @@ _SOURCE = """
+         }
+         OMLX_UNROLL
+         for (int c = 0; c < C; ++c) {
++#ifdef OMLX_INDEXED
++            const long n = ids[n0 + 8 * c];
++#else
+             const long n = n0 + 8 * c;
++#endif
+             const long group = n * (K / GS) + (k + 16 * at.row) / GS;
+             w[c].read(codes + n * (K / 32 * BITS) + (k + 16 * at.row) / 32 * BITS, scales + group, biases + group);
+         }
+@@ -137,12 +150,12 @@ _SOURCE = """
+
+
+ @functools.cache
+-def _kernel():
++def _kernel(indexed=False):
+     return mx.fast.metal_kernel(
+-        name="omlx_matrix_rows_qmm",
+-        input_names=["x", "codes", "scales", "biases"],
++        name="omlx_matrix_rows_qmm" + ("_indexed" if indexed else ""),
++        input_names=["x", "codes", "scales", "biases"] + (["ids"] if indexed else []),
+         output_names=["y"],
+-        header=HEADER,
++        header=HEADER + ("\n#define OMLX_INDEXED\n" if indexed else ""),
+         source=_SOURCE,
+     )
+
+@@ -170,15 +183,22 @@ def multiply(x, codes, scales, biases, *, bits: int, group_size: int, silu: int
+     """``x`` (M, K) times affine weights (N, K) -> (M, N) in x's dtype.
+
+     With ``silu`` the output is the SiLU of the product divided by it."""
+-    rows, width = x.shape
+-    outputs = codes.shape[0]
+-    wide = outputs >= _WIDE_OUTPUTS
++    width = x.shape[1]
++    wide = codes.shape[0] >= _WIDE_OUTPUTS
+     columns = 2 if wide else 1
+     parts = 4 if wide else 8
+     while width % (_INPUT_STEP * parts):
+         parts //= 2
+-    return _kernel()(
+-        inputs=[x, codes, scales, biases],
++    return _launch(x, codes, scales, biases, bits, group_size, parts, columns, silu)
++
++
++def _launch(
++    x, codes, scales, biases, bits, group_size, parts, columns, silu=0, ids=None
++):
++    rows = x.shape[0]
++    outputs = codes.shape[0] if ids is None else ids.size
++    return _kernel(ids is not None)(
++        inputs=[x, codes, scales, biases] + ([ids] if ids is not None else []),
+         template=[
+             ("T", x.dtype),
+             ("TILES", -(-rows // 8)),
+@@ -195,6 +215,58 @@ def multiply(x, codes, scales, biases, *, bits: int, group_size: int, silu: int
+     )[0]
+
+
++@functools.cache
++def _indexed_device():
++    # The virtual Metal device uses the non-NAX 4-way split for this shape.
++    return mx.metal.is_available() and str(
++        mx.device_info().get("architecture", "")
++    ).startswith("air64_")
++
++
++def indexed_logits(hidden, head, ids):
++    """Read selected head rows directly, or return None to use the stock projection.
++
++    The vocabulary planner supplies whole tiles of in-range token IDs. MLX uses
++    a different reduction for one or two input rows and above sixteen rows.
++    """
++    width = hidden.shape[-1]
++    rows = hidden.size // width
++    if not (
++        3 <= rows <= 16
++        and width >= 1024
++        and width % (4 * _INPUT_STEP) == 0
++        and ids.ndim == 1
++        and ids.size >= _WIDE_OUTPUTS
++        and ids.size % 32 == 0
++        and ids.dtype == mx.int32
++        and head.mode == "affine"
++        and head.group_size == 64
++        and head.bits == 4
++        and head.weight.dtype == mx.uint32
++        and head.weight.ndim == 2
++        and head.weight.shape[1] * 8 == width
++        and head.scales.shape
++        == head.biases.shape
++        == (head.weight.shape[0], width // 64)
++        and hidden.dtype == head.scales.dtype == head.biases.dtype == mx.bfloat16
++        and mx.default_device() == mx.gpu
++        and _indexed_device()
++    ):
++        return None
++    output = _launch(
++        hidden.reshape(rows, width),
++        head.weight,
++        head.scales,
++        head.biases,
++        bits=head.bits,
++        group_size=head.group_size,
++        parts=4,
++        columns=4,
++        ids=ids,
++    )
++    return output.reshape(*hidden.shape[:-1], -1)
++
++
+ def quantized_matmul(
+     x, codes, scales, biases, *, group_size: int, bits: int, mode: str
+ ):
+diff --git a/omlx/engine/base.py b/omlx/engine/base.py
+index 60e4f3aa1..f0799fc05 100644
+--- a/omlx/engine/base.py
++++ b/omlx/engine/base.py
+@@ -279,16 +279,28 @@ class BaseEngine(ABC):
+         self,
+         chat_template_kwargs: Optional[Dict[str, Any]],
+         is_partial: Optional[bool],
++        tools: list[dict[str, Any]] | None = None,
+     ) -> tuple[Optional[str], bool]:
+         """Return ``(suffix, persists)`` for the template's generation prompt.
+
+         ``persists`` is True when an assistant turn followed by a user turn still
+-        renders that suffix, so cache state past it stays reusable. Memoized.
++        renders that suffix, so cache state past it stays reusable. Templates
++        can make that depend on the tools list (DeepSeek V4.1 keeps reasoning in
++        history only with tools), so the probe renders with the request's tools.
++        Memoized.
+         """
+         render = getattr(self, "_apply_chat_template", None)
+         if is_partial or not callable(render):
+             return None, False
+-        key = repr(sorted((chat_template_kwargs or {}).items(), key=repr))
++        key = hashlib.blake2b(
++            repr(
++                (
++                    sorted((chat_template_kwargs or {}).items(), key=repr),
++                    tools,
++                )
++            ).encode(),
++            digest_size=16,
++        ).digest()
+         cache = self.__dict__.setdefault("_generation_prompt_cache", {})
+         if key in cache:
+             return cache[key]
+@@ -298,13 +310,13 @@ class BaseEngine(ABC):
+             probe = [{"role": "user", "content": "probe"}]
+             with_prompt = render(
+                 [dict(m) for m in probe],
+-                None,
++                tools,
+                 chat_template_kwargs=chat_template_kwargs,
+                 is_partial=False,
+             )
+             without = render(
+                 [dict(m) for m in probe],
+-                None,
++                tools,
+                 chat_template_kwargs=chat_template_kwargs,
+                 is_partial=False,
+                 add_generation_prompt=False,
+@@ -324,7 +336,7 @@ class BaseEngine(ABC):
+                         {"role": "assistant", "content": "reply"},
+                         {"role": "user", "content": "next"},
+                     ],
+-                    None,
++                    tools,
+                     chat_template_kwargs=chat_template_kwargs,
+                     is_partial=False,
+                     add_generation_prompt=False,
+diff --git a/omlx/engine/batched.py b/omlx/engine/batched.py
+index d194cc913..1ee7bd21b 100644
+--- a/omlx/engine/batched.py
++++ b/omlx/engine/batched.py
+@@ -1499,7 +1499,9 @@ class BatchedEngine(BaseEngine):
+             kwargs,
+             full_prompt_token_count=len(prepared[1]) if prepared is not None else None,
+         )
+-        generation_prompt, persists = self._generation_prompt_text(ct_kwargs, partial)
++        generation_prompt, persists = self._generation_prompt_text(
++            ct_kwargs, partial, template_tools
++        )
+         if generation_prompt:
+             kwargs["generation_prompt_text"] = generation_prompt
+             kwargs["generation_prompt_persists"] = persists
+@@ -1668,7 +1670,9 @@ class BatchedEngine(BaseEngine):
+             kwargs,
+             full_prompt_token_count=len(prepared[1]) if prepared is not None else None,
+         )
+-        generation_prompt, persists = self._generation_prompt_text(ct_kwargs, partial)
++        generation_prompt, persists = self._generation_prompt_text(
++            ct_kwargs, partial, template_tools
++        )
+         if generation_prompt:
+             kwargs["generation_prompt_text"] = generation_prompt
+             kwargs["generation_prompt_persists"] = persists
+diff --git a/omlx/engine/vlm.py b/omlx/engine/vlm.py
+index 20b25353b..0e34461a9 100644
+--- a/omlx/engine/vlm.py
++++ b/omlx/engine/vlm.py
+@@ -2233,7 +2233,7 @@ class VLMBatchedEngine(BaseEngine):
+         if self._loaded:
+             return
+
+-        from mlx_vlm.utils import load as vlm_load
++        from mlx_vlm.utils import load as default_vlm_load
+
+         from ..engine_core import AsyncEngineCore, EngineConfig
+         from ..scheduler import SchedulerConfig
+@@ -2389,6 +2389,13 @@ class VLMBatchedEngine(BaseEngine):
+                 with _load_optiq_vision_sidecar_on_load(
+                     Path(self._model_name)
+                 ):
++                    vlm_load = default_vlm_load
++                    if model_type == "muse_glimmer" and getattr(
++                        self._model_settings, "vision_encoder_on_demand", False
++                    ):
++                        from ..patches.muse_glimmer_loading import load_on_demand
++
++                        vlm_load = load_on_demand
+                     load_kwargs = {
+                         "trust_remote_code": self._trust_remote_code,
+                     }
+@@ -4681,6 +4688,13 @@ class VLMBatchedEngine(BaseEngine):
+             )
+             and (num_images or num_videos)
+             and "vision_tower" not in self._vlm_model
++            and not (
++                model_type == "muse_glimmer"
++                and isinstance(
++                    getattr(self._vlm_model, "_omlx_deferred_vision_module", None),
++                    str,
++                )
++            )
+         ):
+             raise InvalidRequestError(
+                 "This model is loaded without a vision encoder and does not "
+@@ -5766,13 +5780,14 @@ class VLMBatchedEngine(BaseEngine):
+
+         # SpecPrefill: protect the system-prompt region, mirroring stream_chat.
+         self._inject_specprefill_system_end(messages, prompt, kwargs)
+-        generation_prompt, persists = self._generation_prompt_text(ct_kwargs, partial)
++        template_tools = convert_tools_for_template(tools) if tools else None
++        generation_prompt, persists = self._generation_prompt_text(
++            ct_kwargs, partial, template_tools
++        )
+         if generation_prompt:
+             kwargs["generation_prompt_text"] = generation_prompt
+             kwargs["generation_prompt_persists"] = persists
+-        system_prefix = self._system_prefix_ids(
+-            messages, convert_tools_for_template(tools) if tools else None, ct_kwargs
+-        )
++        system_prefix = self._system_prefix_ids(messages, template_tools, ct_kwargs)
+         if system_prefix:
+             kwargs["system_prefix_ids"] = system_prefix
+
+@@ -6026,13 +6041,14 @@ class VLMBatchedEngine(BaseEngine):
+
+         # SpecPrefill: protect the system-prompt region from token dropping.
+         self._inject_specprefill_system_end(messages, prompt, kwargs)
+-        generation_prompt, persists = self._generation_prompt_text(ct_kwargs, partial)
++        template_tools = convert_tools_for_template(tools) if tools else None
++        generation_prompt, persists = self._generation_prompt_text(
++            ct_kwargs, partial, template_tools
++        )
+         if generation_prompt:
+             kwargs["generation_prompt_text"] = generation_prompt
+             kwargs["generation_prompt_persists"] = persists
+-        system_prefix = self._system_prefix_ids(
+-            messages, convert_tools_for_template(tools) if tools else None, ct_kwargs
+-        )
++        system_prefix = self._system_prefix_ids(messages, template_tools, ct_kwargs)
+         if system_prefix:
+             kwargs["system_prefix_ids"] = system_prefix
+
+diff --git a/omlx/engine_pool.py b/omlx/engine_pool.py
+index 617f9462b..9ed4c0ef5 100644
+--- a/omlx/engine_pool.py
++++ b/omlx/engine_pool.py
+@@ -1400,6 +1400,10 @@ class EnginePool:
+         add("external_engine", data.get("external_engine") or None)
+         add("index_cache_freq", normalized_index_cache_freq())
+         add("skip_vision_encoder", bool(data.get("skip_vision_encoder", False)))
++        add(
++            "vision_encoder_on_demand",
++            bool(data.get("vision_encoder_on_demand", False)),
++        )
+         # Embedding audio tower residency is decided at load. The audio length
+         # only matters while the tower is loaded.
+         audio_active = bool(data.get("embedding_audio_enabled", False))
+diff --git a/omlx/memory_monitor.py b/omlx/memory_monitor.py
+index 10dafce08..57e745ffc 100644
+--- a/omlx/memory_monitor.py
++++ b/omlx/memory_monitor.py
+@@ -13,6 +13,7 @@ Key features:
+ from __future__ import annotations
+
+ import logging
++import os
+ import threading
+ import time
+ from collections import Counter
+@@ -77,5 +78,31 @@ def qwen4_gathered_prefill_route(
+
+ _SDPA_FULL_SUPPORTED_HEAD_DIMS = frozenset({64, 72, 80, 96, 128})
+ _SDPA_VECTOR_SUPPORTED_HEAD_DIMS = frozenset({64, 96, 128, 256})
++
++
++def _affine_vector_scratch(heads, kv_heads, dim, rows, tokens):
++    """Upper bound for MLX Metal's two-pass vector SDPA with FP32 inputs."""
++    if dim not in _SDPA_VECTOR_SUPPORTED_HEAD_DIMS or not heads or not kv_heads:
++        return 0
++    # The vector kernel accepts at most 32 query rows per KV head.
++    rows = min(rows, _SDPA_VECTOR_QUERY_TOKEN_THRESHOLD, 32 * kv_heads // heads)
++    # MLX 0.33 chooses the block count by device and visible key count.
++    # Cover all device families without querying Metal from the scheduler.
++    blocks = 128
++    if tokens >= 65536:
++        blocks = 1024
++    elif tokens >= 16384:
++        blocks = 512
++    elif tokens > 8192:
++        blocks = 256
++    try:
++        override = int(os.environ.get("MLX_SDPA_BLOCKS", "0"))
++    except ValueError:
++        override = 0
++    blocks = max(blocks, ((override + 31) // 32) * 32)
++    # Partial output, sum and maximum for each block.
++    return heads * rows * blocks * (dim + 2) * 4
++
++
+ # Default bytes/elem for the materialized unfused score matrix when the model's
+ # compute dtype is unknown. MLX softmax accumulates in fp32, but the dominant
+@@ -965,14 +992,20 @@ class MemoryMonitor:
+             return scratch + profile.estimate_prefill_transient_bytes(n_tokens, kv_len)
+         transient = self._estimate_sdpa_activation_bytes(n_tokens, kv_len)
+         if self._affine_prefill and n_tokens > 0 and kv_len > 0:
+-            from .affine4 import _MAX_SCORE_ELEMENTS
++            from .affine4 import _MAX_SCORE_ELEMENTS, _unpacked_kv_elements
+
+             heads = self._num_attention_heads or self._num_kv_heads or 0
+             kv_heads = self._num_kv_heads or 0
+             dim = self._head_dim or 0
+             rows = max(1, _MAX_SCORE_ELEMENTS // max(1, heads * kv_len))
+-            scores = heads * min(n_tokens, rows) * kv_len * 4
+-            unpacked_kv = 2 * kv_heads * kv_len * dim * 4
++            tile = min(n_tokens, rows)
++            scores = max(
++                heads * tile * kv_len * 4,
++                _affine_vector_scratch(heads, kv_heads, dim, tile, kv_len),
++            )
++            unpacked_kv = (
++                _unpacked_kv_elements(n_tokens, kv_len, kv_heads, dim, dim) * 4
++            )
+             query_and_output = 2 * heads * n_tokens * dim * 4
+             transient = max(transient, unpacked_kv + scores + query_and_output)
+         return transient + scratch
+diff --git a/omlx/model_profiles.py b/omlx/model_profiles.py
+index a2a316a62..ccd965e3b 100644
+--- a/omlx/model_profiles.py
++++ b/omlx/model_profiles.py
+@@ -118,6 +118,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
+         "deepseek_v41_engram_ssd_offload",
+         "hy4_engram_ssd_offload",
+         "skip_vision_encoder",
++        "vision_encoder_on_demand",
+         # Architecture-level prefill strategy; explicit per model.
+         "deepseek_v41_ced_prefill_enabled",
+         # Which other Mac helps depends on this setup, not on the model.
+diff --git a/omlx/model_settings.py b/omlx/model_settings.py
+index f6715b552..b771868b5 100644
+--- a/omlx/model_settings.py
++++ b/omlx/model_settings.py
+@@ -724,6 +724,9 @@ class ModelSettings:
+     trust_remote_code: bool = False
+
+     skip_vision_encoder: bool = False
++    # Muse Glimmer can load its tower just for an uncached image. Explicit
++    # text-only mode takes precedence and never opens the vision weights.
++    vision_encoder_on_demand: bool = False
+
+     # Embedding models with an audio tower (EmbeddingGemma 2): load it so
+     # /v1/embeddings accepts items[].audio. Off by default because the tower is
+diff --git a/omlx/patches/m6_draft_tiles.py b/omlx/patches/m6_draft_tiles.py
+new file mode 100644
+index 000000000..d4aeee239
+--- /dev/null
++++ b/omlx/patches/m6_draft_tiles.py
+@@ -0,0 +1,181 @@
++"""DFlash2 group 128. Preserve original allocation sizes across layout changes."""
++
++from functools import lru_cache
++
++import mlx.core as mx
++
++
++@lru_cache(None)
++def _pack():
++    return mx.fast.metal_kernel(
++        name="glimmer_draft128_pair_q4",
++        input_names=["w", "scales", "biases"],
++        output_names=["p", "s", "b"],
++        source="""
++            using namespace metal;
++            const uint i = thread_position_in_grid.x;
++            const uint group = i / 32;
++            const uint lane = i % 32;
++            const uint shift = 4 * (lane / 4);
++            const uint block = (group / (K/64)) * K + (group % (K/64)) * 8;
++            const uint base = block + (lane % 4) * (K/4);
++            uint2 value = uint2(0);
++            _Pragma("unroll")
++            for (int j = 0; j < 8; ++j) {
++                const uint a = (w[base+j] >> shift) & 15u;
++                const uint b = (w[base+j+K/8] >> shift) & 15u;
++                value[j>>2] |= (a | (b << 4)) << ((j&3)*8);
++            }
++            device uint* g = p + group*64;
++            ((device uint2*)g)[lane] = value;
++            if (lane < 8 && (group%2)==0) {
++                const uint j = block/16 + lane*(K/128);
++                s[(group/2)*8+lane] = scales[j];
++                b[(group/2)*8+lane] = biases[j];
++            }
++        """,
++    )
++
++
++def pack(w, scales, biases):
++    n, k8 = w.shape
++    assert n % 16 == 0 and k8 % 64 == 0 and w.dtype == mx.uint32
++    assert scales.dtype == biases.dtype == mx.bfloat16
++    assert scales.shape == biases.shape == (n, k8 // 16)
++    return _pack()(
++        inputs=[w, scales, biases],
++        template=[("K", k8 * 8)],
++        grid=(n * k8 // 2, 1, 1),
++        threadgroup=(256, 1, 1),
++        output_shapes=[w.shape, scales.shape, biases.shape],
++        output_dtypes=[w.dtype, scales.dtype, biases.dtype],
++    )
++
++
++@lru_cache(None)
++def _unpack():
++    return mx.fast.metal_kernel(
++        name="glimmer_draft128_restore_q4",
++        input_names=["p", "s", "b"],
++        output_names=["w", "scales", "biases"],
++        source="""
++            using namespace metal;
++            const uint i = thread_position_in_grid.x;
++            const uint r = i / (K/8);
++            const uint j = i % 8;
++            const uint group = (r/8)*(K/64) + (i % (K/8))/8;
++            const device uint* g = p + group*64;
++            const device uchar* q = (const device uchar*)g + ((r%8)/2)*8 + j;
++            uint word = 0;
++            _Pragma("unroll")
++            for (int t = 0; t < 8; ++t) {
++                word |= ((uint(q[32*t]) >> (4*(r%2))) & 15u) << (4*t);
++            }
++            w[i] = word;
++            if (i%16 == 0) {
++                scales[i/16] = s[(group/2)*8+r%8];
++                biases[i/16] = b[(group/2)*8+r%8];
++            }
++        """,
++    )
++
++
++def unpack(words):
++    p, s, b = words
++    n, groups = s.shape
++    return _unpack()(
++        inputs=[p, s, b],
++        template=[("K", groups * 128)],
++        grid=(n * groups * 16, 1, 1),
++        threadgroup=(256, 1, 1),
++        output_shapes=[(n, groups * 16), (n, groups), (n, groups)],
++        output_dtypes=[mx.uint32, mx.bfloat16, mx.bfloat16],
++    )
++
++
++@lru_cache(None)
++def _multiply():
++    # Each SIMD group visits a contiguous eighth of K. Only the physical
++    # storage order changes. The final sum follows the ordered verifier.
++    return mx.fast.metal_kernel(
++        name="glimmer_draft128_joint_affine_q4",
++        input_names=["x", "p", "s", "b"],
++        output_names=["y"],
++        source="""
++            using namespace metal;
++            const uint tid = thread_position_in_threadgroup.x;
++            const uint sg = tid / 32;
++            const uint lane = tid % 32;
++            const uint r = (lane >> 4)*4 + ((lane >> 1)&3);
++            const uint pair = ((lane >> 3)&1)*2 + (lane&1);
++            const uint n0 = threadgroup_position_in_grid.y * 16;
++            threadgroup float partials[8][M*16];
++            simdgroup_matrix<float,8,8> acc[M/8][2];
++            _Pragma("unroll")
++            for (int u=0; u<M/8; ++u) {
++                _Pragma("unroll")
++                for (int t=0; t<2; ++t)
++                    acc[u][t] = simdgroup_matrix<float,8,8>(0.0f);
++            }
++            for (uint k0 = sg*(K/8); k0 < (sg+1)*(K/8); k0 += 64) {
++                uint2 words[2];
++                float2 scale[2], bias[2];
++                _Pragma("unroll")
++                for (int t=0; t<2; ++t) {
++                    const uint group = (n0/8+t)*(K/64)+k0/64;
++                    words[t] = ((const device uint2*)p)[group*32+4*r+pair];
++                    scale[t] = float2(((const device bfloat2*)s)[(group/2)*4+pair]);
++                    bias[t] = float2(((const device bfloat2*)b)[(group/2)*4+pair]);
++                }
++                _Pragma("unroll")
++                for (int j=0; j<8; ++j) {
++                    simdgroup_matrix<bfloat,8,8> w[2];
++                    _Pragma("unroll")
++                    for (int t=0; t<2; ++t) {
++                        const uint code = words[t][j>>2] >> ((j&3)*8);
++                        const float2 q = float2(code & 15u,(code>>4)&15u);
++                        const bfloat2 d = bfloat2(q * scale[t] + bias[t]);
++                        w[t].thread_elements()[0] = d.x;
++                        w[t].thread_elements()[1] = d.y;
++                    }
++                    _Pragma("unroll")
++                    for (int u=0; u<M/8; ++u) {
++                        simdgroup_matrix<bfloat,8,8> a;
++                        simdgroup_load(a, x+8*u*K+k0+j*8, K);
++                        _Pragma("unroll")
++                        for (int t=0; t<2; ++t)
++                            simdgroup_multiply_accumulate(acc[u][t], a, w[t], acc[u][t]);
++                    }
++                }
++            }
++            _Pragma("unroll")
++            for (int u=0; u<M/8; ++u) {
++                _Pragma("unroll")
++                for (int t=0; t<2; ++t)
++                    simdgroup_store(acc[u][t], partials[sg]+8*u*16+8*t, 16);
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (tid < M*16) {
++                float value = 0.0f;
++                _Pragma("unroll")
++                for (int s=0; s<8; ++s) value += partials[s][tid];
++                y[(tid/16)*N+n0+tid%16] = bfloat(value);
++            }
++        """,
++    )
++
++
++def multiply(x, words):
++    p, s, b = words
++    batch, m, k = x.shape
++    n = p.shape[0]
++    assert batch == 1 and m in (8, 16) and x.dtype == mx.bfloat16
++    assert k == p.shape[1] * 8 and k % 512 == 0 and n % 16 == 0
++    return _multiply()(
++        inputs=[x, p, s, b],
++        template=[("K", k), ("M", m), ("N", n)],
++        grid=(256, n // 16, 1),
++        threadgroup=(256, 1, 1),
++        output_shapes=[(1, m, n)],
++        output_dtypes=[x.dtype],
++    )[0]
+diff --git a/omlx/patches/m6_layout.py b/omlx/patches/m6_layout.py
+new file mode 100644
+index 000000000..bcf2f5a2d
+--- /dev/null
++++ b/omlx/patches/m6_layout.py
+@@ -0,0 +1,178 @@
++"""Reversible, single-copy projection layout for ordered Glimmer verification."""
++
++import logging
++import time
++from functools import lru_cache
++
++import mlx.core as mx
++from mlx import nn
++from omlx import affine4
++from omlx.custom_kernels.nax import is_nax_available
++from omlx.patches import m6_draft_tiles, m6_tiles
++
++logger = logging.getLogger(__name__)
++
++_SHAPES = (
++    ("mlp", "gate_proj", 19968, 6656),
++    ("mlp", "up_proj", 19968, 6656),
++    ("mlp", "down_proj", 6656, 19968),
++    ("self_attn", "q_proj", 4096, 6656),
++    ("self_attn", "gate_proj", 4096, 6656),
++    ("self_attn", "o_proj", 6656, 4096),
++)
++
++
++@lru_cache(maxsize=1)
++def _hardware():
++    if not mx.metal.is_available() or is_nax_available():
++        return False
++    info = mx.device_info()
++    return (
++        info.get("device_name") == "Apple Paravirtual device"
++        and info.get("architecture") == "air64_v27"
++        and info.get("memory_size") == 24 << 30
++        and affine4._simd_lanes_as_assumed()
++    )
++
++
++class OrderedLinear(nn.Module):
++    """Own only the rearranged bytes for the lifetime of an ordered pass."""
++
++    tiles = m6_tiles
++    group_size = 64
++
++    def __init__(self, layer):
++        super().__init__()
++        self.words = self.tiles.pack(layer.weight, layer.scales, layer.biases)
++        self.train(layer.training)
++        self.freeze()
++
++    def __call__(self, x):
++        return self.tiles.multiply(x, self.words)
++
++    def normal(self):
++        # Avoid allocating and quantizing an unrelated random dense projection.
++        layer = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
++        nn.Module.__init__(layer)
++        layer.bits = 4
++        layer.group_size = self.group_size
++        layer.mode = "affine"
++        layer.weight, layer.scales, layer.biases = self.tiles.unpack(self.words)
++        layer.train(self.training)
++        layer.freeze()
++        return layer
++
++
++class ProposalLinear(OrderedLinear):
++    """Keep the proposal network separate from the shared target head."""
++
++    tiles = m6_draft_tiles
++    group_size = 128
++
++    def __call__(self, x):
++        rows = x.size // x.shape[-1]
++        if rows not in (8, 16) or x.dtype != mx.bfloat16:
++            return self.normal()(x)
++        result = self.tiles.multiply(x.reshape(1, rows, -1), self.words)
++        return result.reshape(*x.shape[:-1], result.shape[-1])
++
++
++_DRAFT_SHAPES = tuple(
++    item for item in _SHAPES if item[:2] != ("self_attn", "gate_proj")
++)
++
++
++def _supported(layer, group_size=64):
++    return (
++        type(layer) is nn.QuantizedLinear
++        and layer.bits == 4
++        and layer.group_size == group_size
++        and layer.mode == "affine"
++        and set(layer) == {"weight", "scales", "biases"}
++        and layer.weight.dtype == mx.uint32
++        and layer.scales.dtype == layer.biases.dtype == mx.bfloat16
++        and layer.weight.shape[0] % 16 == 0
++        and layer.weight.shape[1] % 64 == 0
++        and layer.scales.shape == layer.biases.shape
++        and layer.scales.shape
++        == (layer.weight.shape[0], layer.weight.shape[1] * 8 // group_size)
++    )
++
++
++def _eligible(model, draft=False):
++    if not _hardware():
++        return False
++    if draft:
++        if len(getattr(model, "layers", ())) != 5:
++            return False
++    elif len(model.layers) != 52 or model.args.hidden_size != 6656:
++        return False
++    shapes = _DRAFT_SHAPES if draft else _SHAPES
++    for block in model.layers:
++        for section, field, n, k in shapes:
++            layer = getattr(getattr(block, section, None), field, None)
++            if not _supported(layer, 128 if draft else 64):
++                return False
++            if layer.weight.shape != (n, k // 8):
++                return False
++    return True
++
++
++def costed(model):
++    """Use the measured tree costs only with the corresponding Q24 projections."""
++    if getattr(model, "_m6_excluded", False):
++        return False
++    ordered = getattr(model, "_m6_ordered", False)
++    return bool(ordered) or (ordered is False and _eligible(model))
++
++
++def _convert(layers, ordered, draft=False):
++    shapes = _DRAFT_SHAPES if draft else _SHAPES
++    projection = ProposalLinear if draft else OrderedLinear
++    for block in layers:
++        updates = []
++        for section, field, _, _ in shapes:
++            parent = getattr(block, section)
++            current = getattr(parent, field)
++            if isinstance(current, OrderedLinear) == ordered:
++                continue
++            new = projection(current) if ordered else current.normal()
++            updates.append((parent, field, new))
++        if updates:
++            # Complete one layer at a time. Publish no partially built projection.
++            mx.eval([new.parameters() for _, _, new in updates])
++            for parent, field, new in updates:
++                setattr(parent, field, new)
++
++
++def select(model, ordered, *, draft=False):
++    """Switch between ordered verification and regular MLX forward calls."""
++    current = getattr(model, "_m6_ordered", False)
++    if current == ordered or getattr(model, "_m6_excluded", False):
++        return
++    if ordered and current is False and not _eligible(model, draft):
++        model._m6_excluded = True
++        return
++
++    started = time.perf_counter()
++    # If restoration raises, the next forward must finish the pending switch.
++    model._m6_ordered = None
++    try:
++        _convert(model.layers, ordered, draft)
++    except Exception:
++        if ordered:
++            _convert(model.layers, False, draft)
++            model._m6_ordered = False
++            model._m6_excluded = True
++            logger.warning("Restored the original Glimmer projections", exc_info=True)
++            return
++        raise
++    model._m6_ordered = ordered
++    logger.info(
++        "M6 draft layout ordered=%s in %.3fs, peak %d"
++        if draft
++        else "M6 single layout ordered=%s in %.3fs, peak %d",
++        ordered,
++        time.perf_counter() - started,
++        mx.get_peak_memory(),
++    )
+diff --git a/omlx/patches/m6_tiles.py b/omlx/patches/m6_tiles.py
+new file mode 100644
+index 000000000..940bf8ef2
+--- /dev/null
++++ b/omlx/patches/m6_tiles.py
+@@ -0,0 +1,178 @@
++"""Q24 ordered verification. Preserve original allocation sizes across layout changes."""
++
++from functools import lru_cache
++
++import mlx.core as mx
++
++
++@lru_cache(None)
++def _pack():
++    return mx.fast.metal_kernel(
++        name="glimmer_pair_columns_pair_q4",
++        input_names=["w", "scales", "biases"],
++        output_names=["p", "s", "b"],
++        source="""
++            using namespace metal;
++            const uint i = thread_position_in_grid.x;
++            const uint group = i / 32;
++            const uint lane = i % 32;
++            const uint shift = 4 * (lane / 4);
++            const uint block = (group / (K/64)) * K + (group % (K/64)) * 8;
++            const uint base = block + (lane % 4) * (K/4);
++            uint2 value = uint2(0);
++            _Pragma("unroll")
++            for (int j = 0; j < 8; ++j) {
++                const uint a = (w[base+j] >> shift) & 15u;
++                const uint b = (w[base+j+K/8] >> shift) & 15u;
++                value[j>>2] |= (a | (b << 4)) << ((j&3)*8);
++            }
++            const uint g16 = (group/(K/32))*(K/64) + group%(K/64);
++            const uint side = (group/(K/64))%2;
++            device uint* g = p + (2*g16+side)*64;
++            ((device uint2*)g)[lane] = value;
++            if (lane < 8) {
++                const uint j = block/8 + lane*(K/64);
++                device bfloat* out = side ? b : s;
++                ((device bfloat2*)out)[g16*8+lane] = bfloat2(scales[j], biases[j]);
++            }
++        """,
++    )
++
++
++def pack(w, scales, biases):
++    n, k8 = w.shape
++    assert n % 16 == 0 and k8 % 64 == 0 and w.dtype == mx.uint32
++    assert scales.dtype == biases.dtype == mx.bfloat16
++    assert scales.shape == biases.shape == (n, k8 // 8)
++    return _pack()(
++        inputs=[w, scales, biases],
++        template=[("K", k8 * 8)],
++        grid=(n * k8 // 2, 1, 1),
++        threadgroup=(256, 1, 1),
++        output_shapes=[w.shape, scales.shape, biases.shape],
++        output_dtypes=[w.dtype, scales.dtype, biases.dtype],
++    )
++
++
++@lru_cache(None)
++def _unpack():
++    return mx.fast.metal_kernel(
++        name="glimmer_pair_columns_restore_q4",
++        input_names=["p", "s", "b"],
++        output_names=["w", "scales", "biases"],
++        source="""
++            using namespace metal;
++            const uint i = thread_position_in_grid.x;
++            const uint r = i / (K/8);
++            const uint j = i % 8;
++            const uint group = (r/8)*(K/64) + (i % (K/8))/8;
++            const uint g16 = (group/(K/32))*(K/64) + group%(K/64);
++            const uint side = (group/(K/64))%2;
++            const device uint* g = p + (2*g16+side)*64;
++            const device uchar* q = (const device uchar*)g + ((r%8)/2)*8 + j;
++            uint word = 0;
++            _Pragma("unroll")
++            for (int t = 0; t < 8; ++t) {
++                word |= ((uint(q[32*t]) >> (4*(r%2))) & 15u) << (4*t);
++            }
++            w[i] = word;
++            if (j == 0) {
++                const device bfloat* meta = side ? b : s;
++                const bfloat2 sb = ((const device bfloat2*)meta)[g16*8+r%8];
++                scales[i/8] = sb.x;
++                biases[i/8] = sb.y;
++            }
++        """,
++    )
++
++
++def unpack(words):
++    p, s, b = words
++    n, groups = s.shape
++    return _unpack()(
++        inputs=[p, s, b],
++        template=[("K", groups * 64)],
++        grid=(n * groups * 8, 1, 1),
++        threadgroup=(256, 1, 1),
++        output_shapes=[(n, groups * 8), (n, groups), (n, groups)],
++        output_dtypes=[mx.uint32, mx.bfloat16, mx.bfloat16],
++    )
++
++
++@lru_cache(None)
++def _multiply():
++    return mx.fast.metal_kernel(
++        name="glimmer_pair_columns",
++        input_names=["x", "p", "s", "b"],
++        output_names=["y"],
++        source="""
++            using namespace metal;
++            constexpr int BN = 16;
++            const int tid = thread_position_in_threadgroup.x;
++            const int sg = tid / 32;
++            const int lane = tid % 32;
++            const int r = (lane >> 4) * 4 + ((lane >> 1) & 3);
++            const int pair = ((lane >> 3)&1)*2 + (lane&1);
++            const int n0 = int(threadgroup_position_in_grid.y)*BN;
++            threadgroup float partials[8][M*BN];
++            simdgroup_matrix<float,8,8> v00(0.0f), v01(0.0f), v10(0.0f), v11(0.0f);
++            for (int k0 = sg*(K/8); k0 < (sg+1)*(K/8); k0 += 64) {
++                const int group = (n0/16)*(K/64)+k0/64;
++                const device uint2* tile = (const device uint2*)p + group*64;
++                const uint2 words0 = tile[4*r+pair];
++                const uint2 words1 = tile[32+4*r+pair];
++                const bfloat4 left = ((const device bfloat4*)s)[group*4+pair];
++                const bfloat4 right = ((const device bfloat4*)b)[group*4+pair];
++                const float2 sc0 = float2(left.xz), bias0 = float2(left.yw);
++                const float2 sc1 = float2(right.xz), bias1 = float2(right.yw);
++                _Pragma("unroll")
++                for (int j = 0; j < 8; ++j) {
++                    simdgroup_matrix<bfloat,8,8> w0, w1, a0;
++                    const uint c0 = words0[j>>2] >> ((j&3)*8);
++                    const uint c1 = words1[j>>2] >> ((j&3)*8);
++                    w0.thread_elements()[0] = bfloat(float(c0&15u)*sc0.x+bias0.x);
++                    w0.thread_elements()[1] = bfloat(float((c0>>4)&15u)*sc0.y+bias0.y);
++                    w1.thread_elements()[0] = bfloat(float(c1&15u)*sc1.x+bias1.x);
++                    w1.thread_elements()[1] = bfloat(float((c1>>4)&15u)*sc1.y+bias1.y);
++                    simdgroup_load(a0, x+k0+j*8, K);
++                    simdgroup_multiply_accumulate(v00,a0,w0,v00);
++                    simdgroup_multiply_accumulate(v01,a0,w1,v01);
++                    if (M == 16) {
++                        simdgroup_matrix<bfloat,8,8> a1;
++                        simdgroup_load(a1, x+8*K+k0+j*8, K);
++                        simdgroup_multiply_accumulate(v10,a1,w0,v10);
++                        simdgroup_multiply_accumulate(v11,a1,w1,v11);
++                    }
++                }
++            }
++            simdgroup_store(v00, partials[sg], BN);
++            simdgroup_store(v01, partials[sg]+8, BN);
++            if (M == 16) {
++                simdgroup_store(v10, partials[sg]+8*BN, BN);
++                simdgroup_store(v11, partials[sg]+8*BN+8, BN);
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (tid < M*BN) {
++                float value = 0.0f;
++                _Pragma("unroll")
++                for (int part=0; part<8; ++part) value += partials[part][tid];
++                y[(tid/BN)*N+n0+tid%BN] = bfloat(value);
++            }
++        """,
++    )
++
++
++def multiply(x, words):
++    p, s, b = words
++    batch, m, k = x.shape
++    n = p.shape[0]
++    assert batch == 1 and m in (8, 16) and x.dtype == mx.bfloat16
++    assert k == p.shape[1] * 8 and k % 512 == 0 and n % 16 == 0
++    return _multiply()(
++        inputs=[x, p, s, b],
++        template=[("K", k), ("M", m), ("N", n)],
++        grid=(256, n // 16, 1),
++        threadgroup=(256, 1, 1),
++        output_shapes=[(1, m, n)],
++        output_dtypes=[x.dtype],
++    )[0]
+diff --git a/omlx/patches/mlx_lm_mtp/batch_generator.py b/omlx/patches/mlx_lm_mtp/batch_generator.py
+index 817f8fed5..0bb05d25d 100644
+--- a/omlx/patches/mlx_lm_mtp/batch_generator.py
++++ b/omlx/patches/mlx_lm_mtp/batch_generator.py
+@@ -28,6 +28,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
+ import mlx.core as mx
+ import numpy as np
+
++from omlx.custom_kernels.nax import is_nax_available
+ from omlx.prefill_progress import get_prefill_tracker
+ from omlx.utils.sampling import fused_topk_logprobs, top_k_indices_wide
+
+@@ -2516,6 +2517,31 @@ def _call_backbone_captured(
+         else:
+             plain = _call_backbone(model, inputs, cache)
+         return (*plain, None)
++    if n_confirmed and not sampled and inputs.shape[0] == 1 and inputs.shape[1] <= 16:
++        host = getattr(model, "_language_model", model)
++        eligible = getattr(host, "ordered_verify", None)
++        if eligible is not None and eligible(cache):
++            import mlx.core as mx
++            from . import packed_rows
++
++            tree = packed_rows.current()
++            if tree is None or hasattr(tree, "on_path"):
++                n = inputs.shape[1]
++                width = 8 if n <= 8 and not is_nax_available() else 16
++                layout = packed_rows.PathRows(width, tree, n)
++                with packed_rows.window(layout):
++                    logits, hidden, gdn, captured = _call_backbone_impl(
++                        model,
++                        mx.pad(inputs, [(0, 0), (0, width - n)]),
++                        cache,
++                        n_confirmed,
++                        capture_layer_ids,
++                        sampled,
++                    )
++                if tree is None:
++                    for layer in cache:
++                        layer.commit_rows([n])
++                return logits[:, :n], hidden[:, :n], gdn, [h[:, :n] for h in captured]
+     return _call_backbone_impl(
+         model, inputs, cache, n_confirmed, capture_layer_ids, sampled
+     )
+@@ -4102,11 +4128,22 @@ def _packs_rows(gen_batch) -> bool:
+ def _grows_tree(gen_batch, state: _MtpState) -> bool:
+     host = getattr(gen_batch.model, "_language_model", gen_batch.model)
+     takes_trees = getattr(host, "takes_trees", None)
+-    return (
++    eligible = (
+         takes_trees is not None
+         and getattr(gen_batch, "group_size", len(gen_batch.uids)) == 1
+         and state.depth_sizer is not None
+         and state.depth_sizer.trusts_drafts
++    )
++    if eligible and _is_greedy(gen_batch):
++        ordered = getattr(host, "ordered_verify", None)
++        return (
++            ordered is not None
++            and ordered(gen_batch.prompt_cache)
++            and _proc_list(gen_batch) is None
++            and _cluster_mtp(gen_batch.model) is None
++        )
++    return (
++        eligible
+         and bool(_sparse_top_k(_resolve_sampler(gen_batch)))
+         and _proc_list(gen_batch) is None
+         and _cluster_mtp(gen_batch.model) is None
+@@ -5082,10 +5119,12 @@ def _packed_packet(samplers, logits, layout, drafts, draft_accept_lps_list):
+     limit = layout.counts[:, None] - 1
+     d = drafts.astype(mx.int32)
+     if samplers is None:
+-        nexts = layout.spread(mx.argmax(logits[0], axis=-1).astype(mx.int32))
++        logprobs = _logprobs(logits[0])
++        nexts = layout.spread(_greedy_targets(logprobs))
+         hits = mx.logical_and(nexts[:, :k] == d, mx.arange(k) < limit)
+         kept = mx.cumprod(hits.astype(mx.int32), axis=1).sum(axis=1, keepdims=True)
+     else:
++        logprobs = None
+         ks = [_sparse_top_k(s) for s in samplers]
+         ids, vals = fused_topk_logprobs(logits, max(ks), normalize=True)
+         ids, logp = _filter_support(
+@@ -5094,7 +5133,8 @@ def _packed_packet(samplers, logits, layout, drafts, draft_accept_lps_list):
+         settled = _verify_on_support_batch(ids, logp, d, draft_accept_lps_list, limit)
+         kept, nexts = settled[:, :1], settled[:, k + 1 :]
+     anchors = mx.take_along_axis(nexts, kept, axis=1)
+-    return mx.concatenate([kept, layout.counts[:, None], d, nexts], axis=1), anchors
++    packet = mx.concatenate([kept, layout.counts[:, None], d, nexts], axis=1)
++    return packet, anchors, logprobs
+
+
+ def _verify_stochastic_batch(samplers, logits, drafts, draft_accept_lps_list):
+@@ -5470,6 +5510,7 @@ def _run_verify_cycle_chain(
+     verify_ms=0.0,
+     defer_commit=False,
+     greedy_result=None,
++    greedy_logprobs=None,
+     stochastic_result=None,
+     draft_jobs=None,
+ ) -> None:
+@@ -5514,6 +5555,16 @@ def _run_verify_cycle_chain(
+         # A shared verify was already built from the drafts it was given. A
+         # copy longer than the block is not the drafter's block to clip.
+         limit = state.controller.cur if state.controller is not None else state.depth
++        # A zero-depth probe times the drafter. Copies skip that controller's
++        # observation, so clipping one to zero would repeat the empty probe.
++        if (
++            state.copy_drafts
++            and limit == 0
++            and state.verifies_alone
++            and is_greedy
++            and sync is None
++        ):
++            limit = int(state.drafts.shape[0])
+         if reads:
+             sizer.interrupt()
+         elif sizer is not None:
+@@ -5715,6 +5766,9 @@ def _run_verify_cycle_chain(
+                 verified = int(host.pop())
+         else:
+             host = greedy_result
++            if greedy_logprobs is not None:
++                # MLX leaves the local logsumexp unevaluated for settled rows.
++                combined_lp = greedy_logprobs
+         m = int(host[0])
+         target_ids = host[1 : k + 2]
+         draft_ids = host[k + 2 :]
+@@ -6109,10 +6163,14 @@ def _materialize_mtp_boundary_emit(gen_batch: Any, state: _MtpState) -> None:
+
+     t0 = time.perf_counter()
+     drafter = _drafter_for(gen_batch.model)
++    # A cache boundary can fall inside a verify or on this single-row step.
++    host = getattr(gen_batch.model, "_language_model", gen_batch.model)
++    ordered = hasattr(host, "ordered_verify") and _is_greedy(gen_batch)
+     logits, hidden, _, captured = _call_backbone_captured(
+         gen_batch.model,
+         boundary_tok[:, None],
+         gen_batch.prompt_cache,
++        n_confirmed=int(ordered),
+         capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+     )
+     _clear_rollback(gen_batch.prompt_cache)
+diff --git a/omlx/patches/mlx_lm_mtp/draft_tree.py b/omlx/patches/mlx_lm_mtp/draft_tree.py
+index 81ec2f650..7ab33e881 100644
+--- a/omlx/patches/mlx_lm_mtp/draft_tree.py
++++ b/omlx/patches/mlx_lm_mtp/draft_tree.py
+@@ -132,10 +132,13 @@ class DraftTree(bg.SparseDraftQ):
+     first draw alone.
+     """
+
+-    def __init__(self, tokens, depths, paths, children, candidates, laws, vocab):
++    def __init__(
++        self, tokens, depths, paths, children, candidates, laws, vocab, *, reach=None
++    ):
+         super().__init__(candidates[:1], mx.log(laws[:1]), vocab)
+         self.tokens, self.depths, self.paths = tokens, depths, paths
+         self.children, self.candidates, self.laws = children, candidates, laws
++        self.reach = reach
+
+     def arrays(self) -> list:
+         return [
+@@ -145,28 +148,37 @@ class DraftTree(bg.SparseDraftQ):
+             self.children,
+             self.candidates,
+             self.laws,
+-        ]
++        ] + ([] if self.reach is None else [self.reach])
+
+     def verify_tree(self, gen_batch, state) -> None:
+         """One verify cycle over the whole tree of the batch's only request."""
+         drafter, cache = bg._drafter_for(gen_batch.model), gen_batch.prompt_cache
+         started = time.perf_counter()
+-        step = TreeStep(self)
++        greedy = bg._is_greedy(gen_batch)
++        sizer = getattr(state, "depth_sizer", None)
++        budget = getattr(sizer, "tree_budget", None)
++        width = None
++        if greedy and self.reach is not None and budget is not None:
++            width, expected = budget.choose(self.reach.tolist(), sizer.context)
++        step = TreeStep(self, width)
+         with window(step.layout):
+             logits, hidden, _, captured = bg._call_backbone_captured(
+                 gen_batch.model,
+-                self.tokens[None].astype(mx.uint32),
++                step.tokens[None].astype(mx.uint32),
+                 cache,
+                 n_confirmed=1,
++                sampled=not greedy,
+                 capture_layer_ids=bg._drafter_capture_ids(gen_batch.model),
+             )
+-        step.settle(logits, bg._resolve_sampler(gen_batch))
++        step.settle(logits, None if greedy else bg._resolve_sampler(gen_batch))
+         mx.async_eval(step.packet)
+         predrafted = drafter.predraft_batch(
+             [(gen_batch, state, None, step.count, step.anchor)],
+             packed=(mx.concatenate(captured, axis=-1), step),
+         )
+         slots, picks = step.kept_rows()
++        if width is not None:
++            budget.note(expected, len(slots) - 1)
+         verify_ms = (time.perf_counter() - started) * 1000
+         rows, jobs = mx.array(slots), []
+         # Invariant: the cycle sees the kept path as a chain whose last draft fails.
+@@ -185,7 +197,9 @@ class DraftTree(bg.SparseDraftQ):
+             verify_ms=verify_ms,
+             defer_commit=True,
+             draft_jobs=jobs,
+-            stochastic_result=[len(slots) - 1, *picks, *picks, 0],
++            greedy_logprobs=step.logprobs[rows] if greedy else None,
++            greedy_result=[len(slots) - 1, *picks, 0, *picks] if greedy else None,
++            stochastic_result=None if greedy else [len(slots) - 1, *picks, *picks, 0],
+         )
+         path = KeptPath(slots[: accepted + 1])
+         for layer in cache:
+@@ -200,20 +214,32 @@ class TreeStep:
+     A row is kept when every row on its path holds the token its parent picked.
+     """
+
+-    def __init__(self, tree: DraftTree):
++    def __init__(self, tree: DraftTree, width: int | None = None):
+         self.tree = tree
+-        self.layout = TreeLayout(tree.depths, tree.paths)
++        if width is None:
++            self.tokens = tree.tokens
++            self.layout = TreeLayout(tree.depths, tree.paths)
++        else:
++            # Only growth-ordered trees can drop a suffix. Every retained
++            # row still sees all and only the ancestors on its original path.
++            assert tree.reach is not None and 1 < width <= tree.tokens.size
++            self.tokens = tree.tokens[:width]
++            self.layout = TreeLayout(tree.depths[:width], tree.paths[:width])
+         self.cap = self.layout.cap
+
+     def settle(self, logits: mx.array, sampler) -> None:
+         tree, layout = self.tree, self.layout
+-        support, logp = bg._sparse_support(
+-            logits, [bg._sparse_top_k(sampler)], [sampler], normalize=True
+-        )
+-        picks = settle_rows(
+-            support[0], logp[0], tree.children, tree.candidates, tree.laws
+-        )
+-        agrees = tree.tokens == picks[mx.maximum(layout.parents, 0)]
++        if sampler is None:
++            self.logprobs = bg._logprobs(logits[0])
++            picks = bg._greedy_targets(self.logprobs)
++        else:
++            support, logp = bg._sparse_support(
++                logits, [bg._sparse_top_k(sampler)], [sampler], normalize=True
++            )
++            picks = settle_rows(
++                support[0], logp[0], tree.children, tree.candidates, tree.laws
++            )
++        agrees = self.tokens == picks[mx.maximum(layout.parents, 0)]
+         agrees |= layout.parents < 0
+         kept = mx.all(agrees | ~layout.on_path, axis=1)
+         order = mx.arange(self.cap, dtype=mx.int32)
+diff --git a/omlx/patches/mlx_lm_mtp/fused_batch.py b/omlx/patches/mlx_lm_mtp/fused_batch.py
+index 58dc2dab8..923cd3248 100644
+--- a/omlx/patches/mlx_lm_mtp/fused_batch.py
++++ b/omlx/patches/mlx_lm_mtp/fused_batch.py
+@@ -438,7 +438,7 @@ def _advance_packed(batch, batch_state, total) -> None:
+             capture_layer_ids=bg._drafter_capture_ids(batch.model),
+         )
+     greedy = bool(bg._is_greedy(rows[0]))
+-    packet, anchors = bg._packed_packet(
++    packet, anchors, logprobs = bg._packed_packet(
+         None if greedy else [bg._resolve_sampler(row) for row in rows],
+         logits,
+         layout,
+@@ -488,6 +488,7 @@ def _advance_packed(batch, batch_state, total) -> None:
+             verify_ms=verify_ms,
+             defer_commit=True,
+             draft_jobs=jobs,
++            greedy_logprobs=logprobs[own] if greedy else None,
+             greedy_result=settled if greedy else None,
+             stochastic_result=None if greedy else settled,
+         )
+@@ -578,7 +579,8 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
+     )
+     if raw_logits and all(bg._is_greedy(row) for _, row, _ in rows):
+         # Resolve all acceptance counts and token IDs in one host transfer.
+-        targets = bg._greedy_targets(bg._logprobs(logits))
++        lp_all = bg._logprobs(logits)
++        targets = bg._greedy_targets(lp_all)
+         drafts = inputs[:, 1:].astype(mx.int32)
+         matches = (targets[:, :-1] == drafts).astype(mx.int32)
+         accepted = mx.cumprod(matches, axis=1).sum(axis=1, keepdims=True)
+@@ -684,6 +686,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
+             verify_ms=verify_ms,
+             defer_commit=vector_rollback,
+             draft_jobs=draft_jobs,
++            greedy_logprobs=None if greedy_results is None else lp_all[row_index],
+             greedy_result=None if greedy_results is None else greedy_results[row_index],
+             stochastic_result=(
+                 None if stochastic_results is None else stochastic_results[row_index]
+diff --git a/omlx/patches/mlx_lm_mtp/packed_rows.py b/omlx/patches/mlx_lm_mtp/packed_rows.py
+index 815850e91..414f330a2 100644
+--- a/omlx/patches/mlx_lm_mtp/packed_rows.py
++++ b/omlx/patches/mlx_lm_mtp/packed_rows.py
+@@ -120,6 +120,55 @@ class RowLayout:
+         return rows[self._spread]
+
+
++class PathRows(RowLayout):
++    """A lone verification block with its keys in logical sequence order."""
++
++    def __init__(self, width, tree, live=None):
++        order = mx.arange(width, dtype=mx.int32)
++        super().__init__(mx.zeros_like(order), order, 1, width)
++        self.live = width if live is None else live
++        self.path = None
++        if tree is not None:
++            n = tree.total
++            self.live = n
++            self.depth = mx.concatenate([tree.depth, order[n:]])
++            self.hidden = mx.pad(tree.hidden, [(0, width - n)])
++            ancestors = mx.sort(mx.where(tree.on_path, order[:n], n - 1), axis=1)
++            self.path = mx.pad(ancestors, [(0, width - n), (0, width - n)])
++        self.views = {}
++
++    def view(self, base: int, window: int | None):
++        """Keep the prefix shared and give each row its own contiguous last tiles.
++
++        Global attention loads aligned 64-key tiles. Sliding attention starts
++        at the oldest visible key, so a 32-key load can straddle the branch
++        point by up to 31 keys. Only these final tiles need to be gathered.
++        """
++        key = base, window
++        if key not in self.views:
++            stop = base + self.depth + 1
++            start = mx.maximum(stop - window, 0) if window else self.request
++            spans = mx.stack([start, stop, self.request, self.request], axis=1)
++            cut, stride, indices = base, 0, None
++            if self.path is not None:
++                cut = max(base - 31, 0) if window else base // 64 * 64
++                stride = base + self.cap - cut
++                shared = mx.broadcast_to(mx.arange(cut, base), (self.total, base - cut))
++                indices = mx.concatenate([shared, base + self.path], axis=1).flatten()
++            if not window and base + self.cap < 64 and indices is None:
++                indices = mx.minimum(mx.arange(64 - base) + base, base + self.cap - 1)
++            self.views[key] = (indices, spans, (window or base + self.cap, cut, stride))
++        return self.views[key]
++
++    @staticmethod
++    def banks(array, indices, cut):
++        if indices is None:
++            return array
++        return mx.concatenate(
++            [array[:, :, :cut], mx.take(array, indices, axis=2)], axis=2
++        )
++
++
+ def share_rows(confidence: mx.array, total: int) -> RowLayout:
+     """Give ``total`` rows to the drafts most likely to be reached and accepted.
+
+diff --git a/omlx/patches/mlx_vlm_muse_glimmer_compat/span_attention.py b/omlx/patches/mlx_vlm_muse_glimmer_compat/span_attention.py
+index f86306908..f98de41ff 100644
+--- a/omlx/patches/mlx_vlm_muse_glimmer_compat/span_attention.py
++++ b/omlx/patches/mlx_vlm_muse_glimmer_compat/span_attention.py
+@@ -52,7 +52,9 @@ _PARTIAL = """
+     const short2 at = Frag::get_coord();
+     int row[2], line[2], lo[2], hi[2], last[2], hidden[2];
+     bool live[2];
+-    int begin = (part + 1) * chunk, end = 0;
++    // Ordered single-row loads partition relative to the visible window.
++    const int origin = params[6] ? spans[first] : 0;
++    int begin = origin + (part + 1) * chunk, end = 0;
+     OMLX_NAX_UNROLL
+     for (int i = 0; i < 2; ++i) {
+         row[i] = lead + (at.y + 8 * i) / G;
+@@ -61,8 +63,8 @@ _PARTIAL = """
+         const int span = first + (live[i] ? row[i] - lead : 0) * 4;
+         last[i] = spans[span + 1] - 1;
+         hidden[i] = spans[span + 3];
+-        lo[i] = max(int(spans[span]), part * chunk);
+-        hi[i] = live[i] ? min(int(spans[span + 1]), (part + 1) * chunk) : 0;
++        lo[i] = max(int(spans[span]), origin + part * chunk);
++        hi[i] = live[i] ? min(int(spans[span + 1]), origin + (part + 1) * chunk) : 0;
+         if (lo[i] < hi[i]) {
+             begin = min(begin, lo[i]);
+             end = max(end, hi[i]);
+@@ -92,15 +94,30 @@ _PARTIAL = """
+             }
+         }
+         for (int page = begin; page < end; page += 32) {
+-            const int held = end - page;
++            // Each lane reads two rows per fragment. Only the last pages can branch.
++            int column[4];
++            OMLX_NAX_UNROLL
++            for (int r = 0; r < 4; ++r) {
++                int logical = page + at.y + 8 * r;
++                column[r] = logical >= end ? 0 :
++                    (params[5] && logical >= params[4]
++                        ? int(columns[lead * params[5] + logical - params[4]])
++                        : logical);
++            }
+             Frag::dtype_frag_t<float> S[2] = {
+                 Frag::dtype_frag_t<float>(0), Frag::dtype_frag_t<float>(0)};
+             OMLX_NAX_UNROLL
+             for (int d = 0; d < DF; ++d) {
+                 Frag::dtype_frag_t<T> K0, K1;
+-                Frag::load_rows<T>(K0, kh + long(page) * kst + 16 * d, kst, Int<1>{}, held);
+-                Frag::load_rows<T>(
+-                    K1, kh + long(page + 16) * kst + 16 * d, kst, Int<1>{}, held - 16);
++                OMLX_NAX_UNROLL
++                for (int i = 0; i < 2; ++i) {
++                    OMLX_NAX_UNROLL
++                    for (int c = 0; c < 4; ++c) {
++                        const int x = 16 * d + at.x + c;
++                        K0[4 * i + c] = kh[long(column[i]) * kst + x];
++                        K1[4 * i + c] = kh[long(column[i + 2]) * kst + x];
++                    }
++                }
+                 Frag::mma(S[0], S[1], Q[d], metal::false_type{}, K0, K1, metal::true_type{});
+             }
+             Frag::dtype_frag_t<T> P[2];
+@@ -143,9 +160,15 @@ _PARTIAL = """
+                 OMLX_NAX_UNROLL
+                 for (int f = 0; f < 2; ++f) {
+                     Frag::dtype_frag_t<T> V0, V1;
+-                    const device T* vp = vh + long(page + 16 * f) * vst + 16 * d;
+-                    Frag::load_rows<T>(V0, vp, vst, Int<1>{}, held - 16 * f);
+-                    Frag::load_rows<T>(V1, vp + 16, vst, Int<1>{}, held - 16 * f);
++                    OMLX_NAX_UNROLL
++                    for (int i = 0; i < 2; ++i) {
++                        const device T* vp = vh + long(column[2 * f + i]) * vst + 16 * d + at.x;
++                        OMLX_NAX_UNROLL
++                        for (int c = 0; c < 4; ++c) {
++                            V0[4 * i + c] = vp[c];
++                            V1[4 * i + c] = vp[c + 16];
++                        }
++                    }
+                     Frag::mma(
+                         acc[d], acc[d + 1], P[f], metal::false_type{}, V0, V1,
+                         metal::false_type{});
+@@ -205,15 +228,16 @@ _STAGED_PARTIAL = """
+     if (lead < 0) return;
+     const int first = (batch * rows + lead) * 4;
+     const int bank = spans[first + 2];
+-    const bool pair = lead + 1 < rows && spans[first + 6] == bank;
++    const bool pair = !params[6] && lead + 1 < rows && spans[first + 6] == bank;
+     const bool live = line < G * (lead + 1) || pair;
+     const int row = live ? line / G : lead;
+     const int lo = spans[(batch * rows + row) * 4];
+     const int hi = spans[(batch * rows + row) * 4 + 1];
+     const int hidden = spans[(batch * rows + row) * 4 + 3];
+     const int opens = pair ? min(int(spans[first]), int(spans[first + 4])) : int(spans[first]);
+-    const int begin = max(part * chunk, opens / 32 * 32);
+-    const int end = min((part + 1) * chunk, int(spans[first + (pair ? 5 : 1)]));
++    // Ordered reads start at the oldest visible token, even after a ring rebuild.
++    const int begin = params[6] ? opens + part * chunk : max(part * chunk, opens / 32 * 32);
++    const int end = min((params[6] ? opens : 0) + (part + 1) * chunk, int(spans[first + (pair ? 5 : 1)]));
+     const long slot = (long(site) * rows + row) * parts + part;
+     const device T* qh = q + batch * q_strides[0] +
+         (head * G + line % G) * q_strides[1] + row * q_strides[2] + side + fn;
+@@ -240,8 +264,11 @@ _STAGED_PARTIAL = """
+         for (int e = 0; e < VECTORS; ++e) {
+             const int key = (put + e) / (D / 4);
+             const int at = (put + e) % (D / 4) * 4;
+-            *(threadgroup vec<T, 4>*)(stage + key * LD + at) = page + key < total
+-                ? *(const device vec<T, 4>*)(kh + (page + key) * kst + at)
++            const int logical = page + key;
++            const int physical = params[5] && logical >= params[4] && logical < end
++                ? int(columns[lead * params[5] + logical - params[4]]) : logical;
++            *(threadgroup vec<T, 4>*)(stage + key * LD + at) = logical < (params[6] ? end : total)
++                ? *(const device vec<T, 4>*)(kh + physical * kst + at)
+                 : vec<T, 4>(0);
+         }
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+@@ -275,8 +302,11 @@ _STAGED_PARTIAL = """
+         for (int e = 0; e < VECTORS; ++e) {
+             const int key = (put + e) / (D / 4);
+             const int at = (put + e) % (D / 4) * 4;
+-            *(threadgroup vec<T, 4>*)(stage + key * LD + at) = page + key < total
+-                ? *(const device vec<T, 4>*)(vh + (page + key) * vst + at)
++            const int logical = page + key;
++            const int physical = params[5] && logical >= params[4] && logical < end
++                ? int(columns[lead * params[5] + logical - params[4]]) : logical;
++            *(threadgroup vec<T, 4>*)(stage + key * LD + at) = logical < (params[6] ? end : total)
++                ? *(const device vec<T, 4>*)(vh + physical * vst + at)
+                 : vec<T, 4>(0);
+         }
+         if (page < lo || page + 64 > hi) {
+@@ -370,7 +400,7 @@ def _kernels(staged: bool, gated: bool):
+     return (
+         mx.fast.metal_kernel(
+             name="omlx_span_attention" + ("_staged" if staged else ""),
+-            input_names=["q", "k", "v", "spans", "params", "leads"],
++            input_names=["q", "k", "v", "spans", "params", "leads", "columns"],
+             output_names=["o_part", "stats"],
+             header=_STAGED_HEADER if staged else NAX_TILE_HEADER,
+             source=_STAGED_PARTIAL if staged else _PARTIAL,
+@@ -460,7 +490,16 @@ def _every(rows: int, step: int) -> mx.array:
+
+
+ def span_attention(
+-    queries, keys, values, scale: float, spans, leads=None, gate=None
++    queries,
++    keys,
++    values,
++    scale: float,
++    spans,
++    leads=None,
++    gate=None,
++    *,
++    ordered=None,
++    columns=None,
+ ) -> mx.array:
+     """Attend each query row to its span.
+
+@@ -474,21 +513,36 @@ def span_attention(
+     group = heads // kv_heads
+     staged = not is_nax_available()
+     tall = _STAGED_ROWS if staged else GROUPS[-1] // group
++    if ordered is not None and staged:
++        tall = 1
+     if leads is None or tall == 1:
+         leads = _every(rows, tall)
+     groups = int(leads.shape[0])
+     units = _STAGED_UNITS_PER_CORE if staged else _UNITS_PER_CORE
+-    chunk = chunk_keys(total, sites * groups, units)
++    total, cut, stride = ordered or (total, 0, 0)
++    # Use the 16-row partition even when the same chain takes one tile.
++    chunk = chunk_keys(total, sites * (16 if ordered and staged else groups), units)
+     parts = -(-total // chunk)
+     bits = struct.unpack("<i", struct.pack("<f", scale))[0]
+-    params = mx.array([chunk, parts, bits, rows], dtype=mx.int32)
++    params = mx.array(
++        [chunk, parts, bits, rows, cut, stride, int(ordered is not None)],
++        dtype=mx.int32,
++    )
+     partial, join = _kernels(staged, gate is not None)
+     threads = 16 * group if staged else 32
+     template = [("T", queries.dtype), ("D", width), ("G", group), ("KVH", kv_heads)]
+     lines = sites * rows * parts * group
+     queries = queries if staged else mx.contiguous(queries)
+     o_part, stats = partial(
+-        inputs=[queries, keys, values, spans, params, leads],
++        inputs=[
++            queries,
++            keys,
++            values,
++            spans,
++            params,
++            leads,
++            leads if columns is None else columns,
++        ],
+         template=template,
+         grid=(threads * groups, parts, sites),
+         threadgroup=(threads, 1, 1),
+diff --git a/omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py b/omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py
+index 5bf169621..8d7f0f6b8 100644
+--- a/omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py
++++ b/omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py
+@@ -23,6 +23,7 @@ from mlx_lm.models import cache as lm_cache
+ from mlx_lm.models.rope_utils import initialize_rope
+
+ from omlx.affine4 import Affine4KVCache
++from omlx.patches import m6_layout
+ from omlx.patches.mlx_lm_mtp import packed_rows
+ from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
+ from omlx.patches.qwen35_deferred_realign import tails
+@@ -89,6 +90,9 @@ def _attention_sdpa(
+     mask: Optional[mx.array],
+     sliding_window: Optional[int],
+ ) -> mx.array:
++    # A timed kernel choice at the first token changes the prefix for every verify.
++    if queries.shape[:3] == (1, 32, 1) and isinstance(cache, Affine4KVCache):
++        return cache.attention(queries, keys, values, scale, mask, rows_kernel=False)
+     plain = isinstance(keys, mx.array) and (
+         isinstance(mask, str) or (sliding_window and mask is None)
+     )
+@@ -313,8 +317,21 @@ class Attention(nn.Module):
+         keys, values = cache.append_rows(keys, values, layout)
+         plain = isinstance(keys, mx.array)
+         if plain and span_attention.reads(queries, keys):
++            cols = ordered = None
++            if isinstance(layout, packed_rows.PathRows):
++                cols, spans, ordered = layout.view(
++                    keys.shape[2] - layout.cap, self.sliding_window
++                )
+             output = span_attention.span_attention(
+-                queries, keys, values, self.scale, spans, layout.leads, gate
++                queries,
++                keys,
++                values,
++                self.scale,
++                spans,
++                layout.leads,
++                gate,
++                ordered=ordered,
++                columns=cols,
+             )
+             return project(output, self.o_proj)[0]
+         queries = queries.transpose(2, 1, 0, 3)
+@@ -326,6 +343,8 @@ class Attention(nn.Module):
+                 scale=self.scale,
+                 mask=layout.seen(spans, keys.shape[2])[:, None, None],
+             )
++        elif isinstance(layout, packed_rows.PathRows):
++            output = cache.attend_path(queries, keys, values, self.scale, spans, layout)
+         else:
+             output = cache.attend_rows(queries, keys, values, self.scale, spans, layout)
+         output = output.transpose(2, 0, 1, 3).reshape(1, rows, -1)
+@@ -478,6 +497,12 @@ class TextModel(nn.Module):
+
+     def _run_layers(self, hidden_states, cache, layout) -> mx.array:
+         length = hidden_states.shape[1]
++        use_ordered = (
++            isinstance(layout, packed_rows.PathRows)
++            and hidden_states.shape[0] == 1 and length in (8, 16)
++            and hidden_states.dtype == mx.bfloat16 and is_verify_armed()
++        )
++        m6_layout.select(self, use_ordered)
+         flush = cache is not None
+         verify = flush and length <= _MAX_VERIFY_ROWS
+         if cache is None:
+@@ -549,6 +574,25 @@ class LanguageModel(nn.Module):
+             for layer in cache
+         )
+
++    def uses_m6_tree_costs(self, cache):
++        return m6_layout.costed(self.model) and self.ordered_verify(cache)
++
++    def ordered_verify(self, cache):
++        args = self.args
++        if (args.head_dim, args.num_attention_heads, args.num_key_value_heads) != (128, 32, 2):
++            return False
++        if span_attention.available():
++            return self.takes_trees(cache)
++        return (
++            args.hidden_size == 6656
++            and self.model.takes_spans()
++            and all(
++                hasattr(type(layer), "open_rows")
++                and (not isinstance(layer, Affine4KVCache) or layer.takes_simd_path())
++                for layer in cache
++            )
++        )
++
+     def takes_trees(self, cache) -> bool:
+         """Whether a verify step may hold draft trees."""
+         return self.packs_rows(cache) and self.model.takes_spans()
+diff --git a/omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/muse_glimmer.py b/omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/muse_glimmer.py
+index 57eb1f126..67208a4e3 100644
+--- a/omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/muse_glimmer.py
++++ b/omlx/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/muse_glimmer.py
+@@ -42,6 +42,9 @@ class Model(nn.Module):
+         self.config = config
+         self.model_type = config.model_type
+         self.language_model = LanguageModel(config.text_config)
++        self._init_vision(config)
++
++    def _init_vision(self, config):
+         self.vision_tower = VisionModel(config.vision_config)
+         self.vision_adapter = VisionAdapter(config)
+         self.vision_projection = nn.Linear(
+diff --git a/omlx/patches/muse_glimmer_loading.py b/omlx/patches/muse_glimmer_loading.py
+index 6d2d96845..32a29c18e 100644
+--- a/omlx/patches/muse_glimmer_loading.py
++++ b/omlx/patches/muse_glimmer_loading.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""Load Muse Glimmer's text path without constructing its vision modules."""
++"""Keep only the Muse Glimmer language model resident between requests."""
+
+ from pathlib import Path
+
+@@ -25,18 +25,80 @@ def is_text_only_export(path: str) -> bool:
+
+
+ def load_text_only(path: str, *, trust_remote_code: bool = False, lazy: bool = False):
++    return _load(path, trust_remote_code, lazy, vision_on_demand=False)
++
++
++def load_on_demand(path: str, *, trust_remote_code: bool = False, lazy: bool = False):
++    return _load(path, trust_remote_code, lazy, vision_on_demand=True)
++
++
++class _VisionEncoder(muse_glimmer.Model):
++    """The vision half of the same model, with the original checkpoint keys."""
++
++    def __init__(self, config):
++        nn.Module.__init__(self)
++        self.config = config
++        self.model_type = config.model_type
++        self._init_vision(config)
++
++
++class _OnDemandGlimmer(TextOnlyGlimmer):
++    # The tower is absent from modules() until a cache miss. Its image
++    # position convention still determines which SSD pages are compatible.
++    _omlx_deferred_vision_module = muse_glimmer.VisionModel.__module__
++
++    def __init__(self, config, checkpoint_config):
++        super().__init__(config)
++        self._checkpoint_config = checkpoint_config
++        self._vision_shards = []
++
++    def _encode_image(self, pixel_values, image_grid_thw=None):
++        # Both encode_image and uncached get_input_embeddings reach this
++        # method. A local encoder leaves the serving model unchanged, even
++        # if an image fails or the next request uses cached features.
++        encoder = _VisionEncoder(self.config)
++        weights = {}
++        for shard in self._vision_shards:
++            weights.update(
++                (key, value)
++                for key, value in mx.load(str(shard)).items()
++                if key.startswith(GLIMMER_VISION_PREFIXES)
++            )
++        utils.load_model_weights(
++            encoder,
++            self._checkpoint_config,
++            encoder.sanitize(weights),
++            self.model_path,
++            lazy=True,
++        )
++        features = encoder.encode_image(pixel_values, image_grid_thw=image_grid_thw)
++        # Resolve the lazy graph here so cached features cannot pin the tower.
++        mx.eval(features)
++        return features
++
++
++def _load(path: str, trust_remote_code: bool, lazy: bool, *, vision_on_demand: bool):
+     model_path = Path(path)
+     config = utils.load_config(model_path)
++    # An export without a vision configuration has no tower to load later.
++    vision_on_demand = vision_on_demand and bool(config.get("vision_config"))
+     args = muse_glimmer.ModelConfig.from_dict(config)
+     args = utils.apply_generation_config_defaults(args, config)
+-    model = TextOnlyGlimmer(args)
++    model = (
++        _OnDemandGlimmer(args, config) if vision_on_demand else TextOnlyGlimmer(args)
++    )
+     weights = {}
+     for shard in sorted(model_path.glob("*.safetensors")):
+-        weights.update(
+-            (key, value)
+-            for key, value in mx.load(str(shard)).items()
+-            if not key.startswith(GLIMMER_VISION_PREFIXES)
+-        )
++        has_vision = False
++        for key, value in mx.load(str(shard)).items():
++            if key.startswith(GLIMMER_VISION_PREFIXES):
++                has_vision = True
++            else:
++                weights[key] = value
++        if has_vision and isinstance(model, _OnDemandGlimmer):
++            model._vision_shards.append(shard)
++    if isinstance(model, _OnDemandGlimmer) and not model._vision_shards:
++        raise ValueError("No Muse Glimmer vision weights found for on-demand loading")
+     utils.load_model_weights(
+         model, config, model.sanitize(weights), model_path, lazy=lazy
+     )
+diff --git a/omlx/patches/qwen35_verify_qmm.py b/omlx/patches/qwen35_verify_qmm.py
+index 21ef8e06e..b0ea0d988 100644
+--- a/omlx/patches/qwen35_verify_qmm.py
++++ b/omlx/patches/qwen35_verify_qmm.py
+@@ -85,11 +85,13 @@ from functools import wraps
+ import mlx.core as mx
+ import mlx.nn as nn
+
++from omlx import affine4
+ from omlx.custom_kernels import matrix_rows_qmm, nax_skinny_qmm, row_table_qmm
+ from omlx.custom_kernels.nax import is_nax_available
+ from omlx.utils.gpu_timing import faster_on_this_gpu
+
+ from . import m1_verify_mma, m1_verify_qmv
++from .mlx_lm_mtp import packed_rows
+
+ logger = logging.getLogger(__name__)
+
+@@ -434,20 +436,47 @@ _MMA_BK = 32
+ _MMA_NSG = 8
+
+
+-def _build_mma_kernel(
+-    row_tiles: int, k_val: int, group_size: int, dtype, bits: int = 4
+-):
+-    """Rows padded to ``8 * row_tiles`` x 16 columns per threadgroup.
+-
+-    Eight simdgroups each own one K chunk: they dequantize their BK x BN
+-    weight tile into a private threadgroup buffer and multiply it against
+-    every row tile with simdgroup matrices, so no cross-simdgroup barrier
+-    sits in the K loop. Partial sums are reduced once at the end. K is a
+-    template constant so the chunking folds into the code.
++def _register_mma_loop(loads: str, macs: str) -> str:
++    # Each lane owns two consecutive columns in each of the two 8x8 operands.
++    columns = (0, 1, 8, 9)
++    fetch = "\n".join(
++        f"""
++            const int si{i} = (col + {offset}) * K_by_gs + k0 / GS;
++            const int wi{i} = (col + {offset}) * K_by_8 + k0 / 8;
++            const float s{i} = float(scales[si{i}]);
++            const float b{i} = float(biases[si{i}]);
++            const uint4 lo{i} = *((device const uint4*)(w_q + wi{i}));
++            const uint4 hi{i} = *((device const uint4*)(w_q + wi{i} + 4));"""
++        for i, offset in enumerate(columns)
++    )
++    unpack = "\n".join(
++        f"""
++                const uint word{i} = ks < 4 ? lo{i}[ks & 3] : hi{i}[ks & 3];
++                const uint code{i} = (word{i} >> shift) & 15u;
++                {side}.thread_elements()[{i % 2}] = T(float(code{i}) * s{i} + b{i});"""
++        for i, side in enumerate(("b_L", "b_L", "b_R", "b_R"))
++    )
++    return f"""
++        const int row = int((lane >> 4) * 4 + ((lane >> 1) & 3));
++        const int col = n0 + int(((lane >> 3) & 1) * 4 + (lane & 1) * 2);
++        const int shift = 4 * row;
++        for (int k0 = k_begin; k0 < k_end; k0 += BK) {{
++            {fetch}
++            _Pragma("unroll")
++            for (int ks = 0; ks < BK / BK_SUB; ++ks) {{
++                {loads}
++                {unpack}
++                {macs}
++            }}
++        }}
+     """
+-    import mlx.core as mx
+
+-    key = ("mma", row_tiles, int(k_val), group_size, dtype, bits)
++
++def _build_mma_kernel(
++    row_tiles: int, k_val: int, group_size: int, dtype, bits: int = 4, *, registers=False
++):
++    kind = "mma_register" if registers else "mma"
++    key = (kind, row_tiles, int(k_val), group_size, dtype, bits)
+     if key in _KERNEL_CACHE:
+         return _KERNEL_CACHE[key]
+
+@@ -506,11 +535,39 @@ def _build_mma_kernel(
+         f" simdgroup_store(c{r}R, tg_partials[sg_id] + {r} * 8 * BN + 8, BN);"
+         for r in range(row_tiles)
+     )
++    if registers:
++        loop = _register_mma_loop(loads, macs)
++    else:
++        loop = f"""
++        threadgroup T B_tile[NSG][BK * BN];
++        int dq_n = int(lane) % BN;
++        int dq_k_lane = int(lane) / BN;
++
++        for (int k0 = k_begin; k0 < k_end; k0 += BK) {{
++            _Pragma("unroll")
++            for (int pack_idx = 0; pack_idx < 2; ++pack_idx) {{
++                int dq_k = pack_idx * 2 + dq_k_lane;
++                int n_global = n0 + dq_n;
++                int k_base = k0 + dq_k * 8;
++                float s = float(scales[n_global * K_by_gs + (k_base / GS)]);
++                float b = float(biases[n_global * K_by_gs + (k_base / GS)]);
++                {unpack}
++            }}
++            simdgroup_barrier(mem_flags::mem_threadgroup);
++            for (int ks = 0; ks < BK / BK_SUB; ++ks) {{
++                {loads}
++                simdgroup_load(b_L, B_tile[sg_id] + ks * BK_SUB * BN, BN);
++                simdgroup_load(b_R, B_tile[sg_id] + ks * BK_SUB * BN + 8, BN);
++                {macs}
++            }}
++            simdgroup_barrier(mem_flags::mem_threadgroup);
++        }}
++        """
+     source = f"""
+         using namespace metal;
+         constexpr int BM = {8 * row_tiles};
+         constexpr int BN = {_MMA_BN};
+-        constexpr int BK = {_MMA_BK};
++        constexpr int BK = {group_size if registers else _MMA_BK};
+         constexpr int BK_SUB = 8;
+         constexpr int NSG = {_MMA_NSG};
+         constexpr int GS = {group_size};
+@@ -529,35 +586,11 @@ def _build_mma_kernel(
+         int k_begin = int(sg_id) * K_chunk;
+         int k_end = k_begin + K_chunk;
+
+-        threadgroup T B_tile[NSG][BK * BN];
+         threadgroup float tg_partials[NSG][BM * BN];
+
+         simdgroup_matrix<T, 8, 8> b_L, b_R;
+         {decl}
+-
+-        int dq_n = int(lane) % BN;
+-        int dq_k_lane = int(lane) / BN;
+-
+-        for (int k0 = k_begin; k0 < k_end; k0 += BK) {{
+-            _Pragma("unroll")
+-            for (int pack_idx = 0; pack_idx < 2; ++pack_idx) {{
+-                int dq_k = pack_idx * 2 + dq_k_lane;
+-                int n_global = n0 + dq_n;
+-                int k_base = k0 + dq_k * 8;
+-                float s = float(scales[n_global * K_by_gs + (k_base / GS)]);
+-                float b = float(biases[n_global * K_by_gs + (k_base / GS)]);
+-                {unpack}
+-            }}
+-            simdgroup_barrier(mem_flags::mem_threadgroup);
+-            for (int ks = 0; ks < BK / BK_SUB; ++ks) {{
+-                {loads}
+-                simdgroup_load(b_L, B_tile[sg_id] + ks * BK_SUB * BN, BN);
+-                simdgroup_load(b_R, B_tile[sg_id] + ks * BK_SUB * BN + 8, BN);
+-                {macs}
+-            }}
+-            simdgroup_barrier(mem_flags::mem_threadgroup);
+-        }}
+-
++        {loop}
+         {stores}
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+@@ -575,7 +608,7 @@ def _build_mma_kernel(
+
+     dtype_tag = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
+     kernel = mx.fast.metal_kernel(
+-        name=f"omlx_vk_mma_rt{row_tiles}_k{int(k_val)}_q{bits}_gs{group_size}_"
++        name=f"omlx_vk_{kind}_rt{row_tiles}_k{int(k_val)}_q{bits}_gs{group_size}_"
+         f"{dtype_tag}",
+         input_names=["x", "w_q", "scales", "biases", "N_size"],
+         output_names=["y"],
+@@ -1155,7 +1188,19 @@ def vk_qmm_mma(x2, w_q, scales, biases, *, group_size: int, bits: int = 4):
+     row_tiles = (M + 7) // 8
+     bm = 8 * row_tiles
+     xm, M0 = _pad_rows(mx, x2, bm)
+-    kernel = _build_mma_kernel(row_tiles, K, group_size, x2.dtype, bits)
++    # One complete quantization group must fit inside each simdgroup's K range.
++    registers = (
++        bits == 4
++        and group_size == 64
++        and K % (_MMA_NSG * group_size) == 0
++        and M in (8, 16)
++        and x2.dtype == scales.dtype == biases.dtype == mx.bfloat16
++        and _ordered_simd()
++        and affine4._simd_lanes_as_assumed()
++    )
++    kernel = _build_mma_kernel(
++        row_tiles, K, group_size, x2.dtype, bits, registers=registers
++    )
+     (y,) = kernel(
+         inputs=[xm, w_q, scales, biases, N],
+         template=[("T", x2.dtype)],
+@@ -1814,7 +1859,13 @@ def _route_key(layer, rows: int, width: int, outputs: int, dtype) -> tuple:
+     return route, (rows + 7) // 8, width, outputs, bits, group_size, dtype
+
+
++def _ordered_simd():
++    return isinstance(packed_rows.current(), packed_rows.PathRows) and not is_nax_available()
++
++
+ def _layer_route(layer, rows: int, width: int, outputs: int, dtype):
++    if _ordered_simd():
++        return _verify_route(16, width, outputs, layer.bits, layer.group_size, dtype)
+     key = _route_key(layer, rows, width, outputs, dtype)
+     return key[0] if _TIMED_ROUTES.get(key, True) else None
+
+@@ -1914,6 +1965,7 @@ def _row_table_wins(linears, rows: int, dtype) -> bool:
+         and _is_armed()
+         and not is_nax_available()
+         and all(isinstance(linear, nn.QuantizedLinear) for linear in linears)
++        and not _ordered_simd()
+         and _TABLE_ROUTES.get(_table_key(linears, dtype), False)
+     )
+
+@@ -2067,6 +2119,11 @@ def apply_verify_qmm_patch() -> bool:
+             route = "skinny"
+         else:
+             route = _layer_route(self, rows, K, N, x.dtype)
++        # Stock QMM changes reduction order at eight rows. Only MMA uses
++        # the same tile across both widths of a simdgroup path.
++        if rows == 8 and route != "mma" and _ordered_simd():
++            wide = mx.pad(x, [(0, 0), (0, 8), (0, 0)])
++            return patched_call(self, wide)[:, :8]
+         if route is None:
+             return orig_call(self, x)
+         try:
+diff --git a/omlx/scheduler.py b/omlx/scheduler.py
+index acdb36015..488c897e6 100644
+--- a/omlx/scheduler.py
++++ b/omlx/scheduler.py
+@@ -27,7 +27,7 @@ from collections.abc import Callable, Collection, Container
+ from contextlib import contextmanager, suppress
+ from dataclasses import dataclass, field
+ from enum import Enum
+-from functools import partial
++from functools import cached_property, partial
+ from pathlib import Path
+ from typing import Any, NamedTuple, Optional
+
+@@ -738,6 +738,7 @@ class _InflightStoreInfo:
+     extra_key_token_start: int | None = None
+     extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None
+     shared_prefix_len: int = 0  # Shared system-prefix tail the store also writes
++    extra_tail_len: int = 0  # Generation-prompt tail the store also writes
+
+
+ class _CacheKeys(NamedTuple):
+@@ -1662,8 +1663,11 @@ _QSA_KV_CACHE_TYPES = frozenset(
+ )
+
+
+-# The one snapshot source allowed off the block grid.
++# Snapshot sources allowed off the block grid: the generation-prompt tail
++# captured while prefilling, and the completion tail captured at request end.
+ _TAIL_SNAPSHOT_SOURCE = "prefill_tail"
++_COMPLETION_TAIL_SOURCE = "completion_tail"
++_TAIL_SNAPSHOT_SOURCES = (_TAIL_SNAPSHOT_SOURCE, _COMPLETION_TAIL_SOURCE)
+
+
+ def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
+@@ -2619,6 +2623,8 @@ class _BoundarySnapshotProvider:
+         in_memory_snapshots: dict[int, Any],
+         paged_ssd_manager: Any | None = None,
+         tail_terminal_token_count: int | None = None,
++        extra_tail_token_count: int | None = None,
++        extra_tail_snapshot: Any | None = None,
+     ) -> None:
+         self._store = store
+         self._request_id = request_id
+@@ -2627,6 +2633,10 @@ class _BoundarySnapshotProvider:
+         self._paged_ssd_manager = paged_ssd_manager
+         # Set when the stored sequence ends on a tail snapshot, not a boundary.
+         self.tail_terminal_token_count = tail_terminal_token_count
++        # A shallower tail stored beside the terminal (the generation-prompt
++        # tail under a deeper completion tail); not a block boundary itself.
++        self.extra_tail_token_count = extra_tail_token_count
++        self._extra_tail_snapshot = extra_tail_snapshot
+         self.keep_staged_files = False
+
+     def __contains__(self, tc: int) -> bool:
+@@ -2641,6 +2651,11 @@ class _BoundarySnapshotProvider:
+                 return self._store.load(self._request_id, tc)
+         return None
+
++    def release(self, tc: int) -> None:
++        """Delete the staged snapshot of a boundary whose block is stored."""
++        if self._store is not None and not self.keep_staged_files:
++            self._store.discard(self._request_id, tc)
++
+     def keys(self):
+         return self._valid_tcs
+
+@@ -2656,6 +2671,29 @@ class _BoundarySnapshotProvider:
+             snap = self._in_memory.get(tc)
+             if snap is not None:
+                 yield snap
++        if self._extra_tail_snapshot is not None:
++            yield self._extra_tail_snapshot
++
++    def extra_tail_provider(self) -> "_BoundarySnapshotProvider | None":
++        """Provider for the generation-prompt tail stored beside the terminal."""
++        tc = self.extra_tail_token_count
++        if tc is None:
++            return None
++        snapshot = self._extra_tail_snapshot
++        if snapshot is None and self._store is not None:
++            snapshot = self._store.load(self._request_id, tc)
++        if snapshot is None:
++            return None
++        provider = _BoundarySnapshotProvider(
++            store=self._store,
++            request_id=self._request_id,
++            valid_tcs=[tc],
++            in_memory_snapshots={tc: snapshot},
++            paged_ssd_manager=self._paged_ssd_manager,
++            tail_terminal_token_count=tc,
++        )
++        provider.keep_staged_files = self.keep_staged_files
++        return provider
+
+     def staged_snapshot(self, token_count: int) -> Path | None:
+         return self._store and self._store._file_path(self._request_id, token_count)
+@@ -3566,6 +3604,25 @@ class Scheduler:
+                     extra_key_ranges,
+                     hot_cache_write_back,
+                 )
++            tail_provider = getattr(
++                intermediate_snapshots, "extra_tail_provider", None
++            )
++            if callable(tail_provider):
++                provider = tail_provider()
++                if provider is not None:
++                    self._store_branch_tail(
++                        request_id,
++                        token_sequence_to_store[
++                            : provider.tail_terminal_token_count
++                        ],
++                        cache_to_store,
++                        model_cache_config,
++                        provider,
++                        extra_keys,
++                        extra_key_token_start,
++                        extra_key_ranges,
++                        hot_cache_write_back,
++                    )
+         finally:
+             if self.paged_cache_manager is not None:
+                 block_table = (
+@@ -3665,6 +3722,60 @@ class Scheduler:
+                 self.paged_cache_manager.release_for_eviction(table.block_ids)
+             self.block_aware_cache.clear_request_entry(store_id)
+
++    def _store_branch_tail(
++        self,
++        request_id: str,
++        tokens: list[int],
++        cache: list[Any],
++        model_cache_config: Any | None,
++        provider: "_BoundarySnapshotProvider",
++        extra_keys: tuple[Any, ...] | None,
++        extra_key_token_start: int | None,
++        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
++        hot_cache_write_back: bool,
++    ) -> None:
++        """Store a tail that branches off the grid blocks of a stored sequence."""
++        store_id = f"{request_id}#tail"
++        block_size = self.config.paged_cache_block_size
++        grid = len(tokens) // block_size * block_size
++        try:
++            if grid:
++                # Start the table from the stored grid so the tail is the only
++                # new block and hangs under the right parent.
++                table, _ = self.block_aware_cache.fetch_cache(
++                    store_id,
++                    tokens[:grid],
++                    extra_keys=extra_keys,
++                    extra_key_token_start=extra_key_token_start,
++                    extra_key_ranges=extra_key_ranges,
++                    record_stats=False,
++                )
++                if table is None or table.num_tokens != grid:
++                    return
++            self.block_aware_cache.store_cache(
++                store_id,
++                tokens,
++                cache,
++                model_cache_config=model_cache_config,
++                boundary_snapshots=provider,
++                extra_keys=extra_keys,
++                extra_key_token_start=extra_key_token_start,
++                extra_key_ranges=extra_key_ranges,
++                hot_cache_write_back=hot_cache_write_back,
++                _store_tail_terminal=True,
++            )
++        except Exception as e:
++            logger.debug("Branch tail store failed for %s: %s", request_id, e)
++        finally:
++            table = (
++                self.paged_cache_manager.detach_block_table(store_id)
++                if self.paged_cache_manager is not None
++                else None
++            )
++            if table is not None:
++                self.paged_cache_manager.release_for_eviction(table.block_ids)
++            self.block_aware_cache.clear_request_entry(store_id)
++
+     def _drain_pending_async_removes(self) -> bool:
+         """Process deferred batch_generator.remove() calls from prior steps.
+
+@@ -9320,6 +9431,53 @@ class Scheduler:
+         tokens = int(self._JUNCTION_MIN_MS / self._prefill_ms_per_token)
+         return min(self._JUNCTION_MIN_TOKENS, max(self._JUNCTION_FLOOR_TOKENS, tokens))
+
++    _PARAGRAPH_TAIL_WINDOW = 4096
++
++    @cached_property
++    def _paragraph_break_token_ids(self) -> frozenset[int]:
++        breaks = set()
++        try:
++            for n in range(2, 7):
++                for prefix in ("", "x:"):
++                    ids = self.tokenizer.encode(
++                        prefix + "\n" * n, add_special_tokens=False
++                    )
++                    if not ids:
++                        continue
++                    decoded = self.tokenizer.decode([ids[-1]])
++                    if len(decoded) >= 2 and not decoded.strip("\n"):
++                        breaks.add(ids[-1])
++        except (TypeError, ValueError, RuntimeError) as exc:
++            logger.debug("Cannot identify paragraph breaks: %s", exc)
++            return frozenset()
++        return frozenset(breaks)
++
++    def _resolve_paragraph_end(self, request: Request) -> None:
++        if (
++            request.junction_end
++            or request.system_prefix_end
++            or request.skip_cache_store
++        ):
++            return
++        tokens = request.prompt_token_ids
++        block_size = self.config.paged_cache_block_size
++        limit = request.generation_prompt_start or len(tokens) - 1
++        if block_size <= 0 or not self._detect_boundary_snapshot_need():
++            return
++        min_tokens = self._junction_min_tokens(request)
++        if limit - request.cached_tokens <= min_tokens:
++            return
++        breaks = self._paragraph_break_token_ids
++        if not breaks:
++            return
++        start = max(request.cached_tokens, limit - self._PARAGRAPH_TAIL_WINDOW)
++        for index in range(limit - 2, start - 1, -1):
++            if tokens[index] in breaks:
++                request.junction_end = junction_end(
++                    request, index + 1, block_size, min_tokens
++                )
++                return
++
+     def _resolve_junction_end(self, request: "Request") -> None:
+         """Plan a shared tail where this prompt leaves a recently stored sequence.
+
+@@ -9982,7 +10140,7 @@ class Scheduler:
+         if (
+             block_size <= 0
+             or token_count <= 0
+-            or (token_count % block_size != 0 and source != _TAIL_SNAPSHOT_SOURCE)
++            or (token_count % block_size != 0 and source not in _TAIL_SNAPSHOT_SOURCES)
+         ):
+             self._boundary_snapshot_diagnostics.record(
+                 "capture_skipped",
+@@ -10669,6 +10827,34 @@ class Scheduler:
+                 extracted_in_memory[tc] = extracted_snapshot
+                 provider_tcs.append(tc)
+
++        # A completion tail deeper than the generation prompt keeps the prompt
++        # tail too: a next turn that strips reasoning still resumes at the
++        # marker instead of walking back to the block grid.
++        extra_tail_tc = None
++        extra_tail_snapshot = None
++        if (
++            tail_terminal
++            and 0 < marker < latest_tc
++            and marker % block_size
++            and marker in snapshots
++        ):
++            snap = snapshots[marker]
++            if snap is None:
++                if self._boundary_snapshot_store is not None:
++                    extra_tail_tc = marker
++            elif (
++                isinstance(snap, tuple)
++                and len(snap) == 2
++                and snap[0] == self._PREFILL_SNAPSHOT_MARKER
++            ):
++                extra_tail_tc = marker
++                extra_tail_snapshot = snap[1]
++            else:
++                extracted_tail, _ = self._extract_snapshot_cache_states(snap)
++                if extracted_tail:
++                    extra_tail_tc = marker
++                    extra_tail_snapshot = extracted_tail
++
+         intermediate_snapshots = _BoundarySnapshotProvider(
+             store=self._boundary_snapshot_store,
+             request_id=request_id,
+@@ -10676,6 +10862,8 @@ class Scheduler:
+             in_memory_snapshots=extracted_in_memory,
+             paged_ssd_manager=self.paged_ssd_cache_manager,
+             tail_terminal_token_count=latest_tc if tail_terminal else None,
++            extra_tail_token_count=extra_tail_tc,
++            extra_tail_snapshot=extra_tail_snapshot,
+         )
+
+         token_sequence = (
+@@ -10948,12 +11136,95 @@ class Scheduler:
+             )
+             return None
+
++    def _completion_tail_marker(self, request: "Request") -> int:
++        """Generation-prompt marker when a completion tail past it is cacheable."""
++        marker = getattr(request, "generation_prompt_start", 0) or 0
++        if (
++            marker <= 0
++            or not getattr(request, "generation_prompt_persists", False)
++            or not _output_tokens_cacheable(request)
++            or self.config.paged_cache_block_size <= 0
++            or not self._detect_boundary_snapshot_need()
++        ):
++            return 0
++        return marker
++
++    def _capture_completion_tail(self, request: "Request", cache: list[Any]) -> None:
++        """Snapshot the decode cache at its own offset when that extends past the marker.
++
++        Speculative decode can leave the cache a token below the emitted
++        sequence, and a parser stop can leave it at or past the scheduler's
++        stop; the cache offset is the deepest prefix the next turn shares.
++        """
++        marker = self._completion_tail_marker(request)
++        if marker <= 0:
++            return
++        offsets = [
++            offset
++            for layer in cache
++            if (offset := _first_leaf_cache_offset(layer)) is not None
++        ]
++        if not offsets or any(offset != offsets[0] for offset in offsets):
++            return
++        token_count = offsets[0]
++        folded = _request_count(request, "requeued_output_tokens")
++        sequence_len = len(request.prompt_token_ids) + len(
++            request.output_token_ids[folded:]
++        )
++        if (
++            token_count <= marker
++            or token_count > sequence_len
++            or token_count < self._minimum_prefill_prefix(request)
++        ):
++            return
++        existing = self._boundary_cache_snapshots.get(request.request_id)
++        if existing and max(existing) >= token_count:
++            return
++        snapshot = [
++            c if type(c).__name__ not in _KNOWN_SLICEABLE_CACHE_TYPES else None
++            for c in cache
++        ]
++        aligned = token_count % self.config.paged_cache_block_size == 0
++        self._on_prefill_boundary_snapshot(
++            request.request_id,
++            snapshot,
++            token_count,
++            source="completion" if aligned else _COMPLETION_TAIL_SOURCE,
++            snapshot_block_size=self._boundary_snapshot_block_size(
++                request, token_count
++            ),
++        )
++
++    def _extract_live_decode_cache(self, request_id: str, uid: int) -> list[Any] | None:
++        """Extract a decoding row's cache for a completion tail snapshot."""
++        if self.batch_generator is None or uid is None or uid < 0:
++            return None
++        try:
++            _safe_sync_stream(self._stream)
++            with mx.stream(self._stream):
++                result = self.batch_generator.extract_cache([uid])
++        except Exception as e:
++            if is_command_buffer_error(e):
++                raise
++            logger.debug(
++                "Failed to extract live cache for completion tail %s: %s",
++                request_id,
++                e,
++            )
++            return None
++        entry = result.get(uid) if result else None
++        if not entry or not isinstance(entry[0], list):
++            return None
++        return entry[0]
++
+     def _capture_finished_boundary_snapshot(
+         self, request: Request, cache: list[Any]
+     ) -> None:
+         """Preserve a verified terminal boundary after the generator drops its UID.
+
+-        Only an aligned end qualifies; a prefill tail below it does not block it.
++        An aligned end is captured as a boundary; any other end can still be a
++        completion tail past the generation prompt. A prefill tail below the
++        end blocks neither.
+         """
+         if getattr(request, "skip_cache_store", False):
+             return
+@@ -10966,7 +11237,6 @@ class Scheduler:
+         if (
+             block_size <= 0
+             or token_count <= 0
+-            or token_count % block_size
+             or not self._detect_boundary_snapshot_need()
+         ):
+             return
+@@ -10982,7 +11252,12 @@ class Scheduler:
+             for layer in cache
+             if (offset := _first_leaf_cache_offset(layer)) is not None
+         ]
+-        if not offsets or any(offset != token_count for offset in offsets):
++        if (
++            not offsets
++            or any(offset != token_count for offset in offsets)
++            or token_count % block_size
++        ):
++            self._capture_completion_tail(request, cache)
+             return
+         self._on_prefill_boundary_snapshot(
+             request.request_id,
+@@ -11031,6 +11306,14 @@ class Scheduler:
+             ]
+         elif folded_output_tokens:
+             prompt_tokens = prompt_tokens[:-folded_output_tokens]
++        if self._completion_tail_marker(request) > 0:
++            # The parser stop skipped the generator's terminal response; take
++            # the tail from that response's cache or from the live row.
++            tail_cache = getattr(request, "_late_prompt_cache", None)
++            if tail_cache is None:
++                tail_cache = self._extract_live_decode_cache(request_id, uid)
++            if tail_cache is not None:
++                self._capture_completion_tail(request, tail_cache)
+         boundary_override = self._get_boundary_store_override(request_id, prompt_tokens)
+         if boundary_override is not None:
+             (
+@@ -11763,10 +12046,17 @@ class Scheduler:
+     _SSD_PREFETCH_MIN_BYTES = 256 * 1024**2
+
+     def _restorable_prefix_len(
+-        self, prompt_len: int, common: int, stored_len: int, shared_prefix_len: int
++        self,
++        prompt_len: int,
++        common: int,
++        stored_len: int,
++        shared_prefix_len: int,
++        extra_tail_len: int = 0,
+     ) -> int:
+         block = max(1, self.config.paged_cache_block_size)
+         restorable = (common // block) * block
++        if restorable < extra_tail_len <= common:
++            restorable = extra_tail_len
+         exact_hit = restorable == prompt_len
+         if exact_hit:
+             if self._gdn_split_active():
+@@ -11813,7 +12103,11 @@ class Scheduler:
+                 ),
+             )
+             restorable = self._restorable_prefix_len(
+-                len(prompt), common, len(info.tokens), info.shared_prefix_len
++                len(prompt),
++                common,
++                len(info.tokens),
++                info.shared_prefix_len,
++                info.extra_tail_len,
+             )
+             if not restorable:
+                 continue
+@@ -12300,7 +12594,10 @@ class Scheduler:
+             minimum_prefix = 0
+
+         prefix_cache = self._prefix_cache_for(request)
+-        if prefix_cache is not None and not self._model_has_unreconstructible_cache():
++        cacheable = (
++            prefix_cache is not None and not self._model_has_unreconstructible_cache()
++        )
++        if cacheable:
+             if request.block_table is not None:
+                 prefix_cache.release_cache(request.request_id)
+                 request.block_table = None
+@@ -12553,6 +12850,8 @@ class Scheduler:
+         if not request.bypass_prefix_cache:
+             self._log_prefix_divergence(request)
+             self._resolve_junction_end(request)
++            if cacheable:
++                self._resolve_paragraph_end(request)
+
+         # SpecPrefill: score remaining tokens with draft model if applicable.
+         # Must run AFTER prefix cache check (scoring applies only to uncached suffix).
+@@ -13902,6 +14201,9 @@ class Scheduler:
+             extra_keys=request.vlm_extra_keys_for_cache,
+             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
+             extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
++            extra_tail_len=(
++                getattr(snapshots, "extra_tail_token_count", None) or 0
++            ),
+         )
+         # No batch row: the drain only waits for the store, then cleans up.
+         self._pending_async_removes.append((None, request_id, future))
+@@ -15549,6 +15851,20 @@ class Scheduler:
+                 continue
+
+             if request_id in finished_ids:
++                # A parser stop finishes the request before the generator's
++                # own terminal response for the same burst; keep its cache
++                # for the completion tail snapshot.
++                late_cache = getattr(response, "prompt_cache", None)
++                if late_cache is not None:
++                    finished_request = self.running.get(request_id)
++                    if (
++                        finished_request is not None
++                        and getattr(finished_request, "_extracted_cache", None) is None
++                    ):
++                        if len(self.uid_to_request_id) > 1:
++                            with mx.stream(self._stream):
++                                late_cache = _detach_finished_row(late_cache)
++                        finished_request._late_prompt_cache = late_cache
+                 continue
+
+             request = self.running.get(request_id)
+@@ -16276,6 +16592,14 @@ class Scheduler:
+                                         shared_prefix_len=(
+                                             len(system_store[0]) if system_store else 0
+                                         ),
++                                        extra_tail_len=(
++                                            getattr(
++                                                intermediate_snapshots,
++                                                "extra_tail_token_count",
++                                                None,
++                                            )
++                                            or 0
++                                        ),
+                                     )
+                                 )
+                             else:
+diff --git a/omlx/speculative/dflash/depth.py b/omlx/speculative/dflash/depth.py
+index 0ec4ce6c1..eafa8ade5 100644
+--- a/omlx/speculative/dflash/depth.py
++++ b/omlx/speculative/dflash/depth.py
+@@ -377,6 +377,70 @@ class SizerStats:
+         return self.costs.setdefault(DepthStats.context_range(context), ({}, {}))
+
+
++class TreeBudget:
++    """Price a greedy tree on a long Glimmer simdgroup path.
++
++    The tree grows in descending order of estimated reach. Every prefix
++    includes the ancestors of its last node, so any prefix is safe to verify.
++    The target still chooses each committed token.
++    """
++
++    # Q24 Affine8, 13 global layers, virtual Mac without TensorOps. The
++    # eighth to ninth row doubles the projection tile. Within each tile
++    # the variable part is the time to read a row of the global KV banks.
++    FIXED_MS = 184.0
++    EXTRA_TILE_MS = 82.0
++    ROW_MS_PER_KEY = 13.1 / 260353
++
++    def __init__(self):
++        # Starting exponent fitted to observed node reach on long recall.
++        self.power = 1.44
++        self.expected = 0.0
++        self.accepted = 0.0
++
++    def choose(self, reach, context: int) -> tuple[int, float]:
++        """Return the best width and expected accepted drafts at that width."""
++        row_ms = context * self.ROW_MS_PER_KEY
++        width, expected, total, best = 1, 0.0, 0.0, -1.0
++        # The anchor is guaranteed. A draft tree needs at least one child.
++        for n, chance in enumerate(reach[1:], 2):
++            total += chance**self.power
++            cost = self.FIXED_MS + row_ms * n + (self.EXTRA_TILE_MS if n > 8 else 0)
++            rate = (1.0 + total) / cost
++            if rate > best:
++                width, expected, best = n, total, rate
++        return width, expected
++
++    def note(self, expected: float, accepted: int) -> None:
++        # These probabilities already include the ancestors. Calibrate the
++        # sum for the rows actually verified, separately for each request.
++        self.expected = self.expected * ConfidenceSizer.SHARP_MEMORY + expected
++        self.accepted = self.accepted * ConfidenceSizer.SHARP_MEMORY + accepted
++        prior = ConfidenceSizer.SHARP_PRIOR
++        ratio = (self.accepted + prior) / (self.expected + prior)
++        low, high = ConfidenceSizer.SHARP_RANGE
++        self.power = min(
++            high, max(low, self.power * ratio**-ConfidenceSizer.SHARP_RATE)
++        )
++
++
++class M6TreeBudget(TreeBudget):
++    """Single-client Glimmer on the 24 GiB virtual M6.
++
++    A draft can propose eight rows or sixteen. The target pays for an
++    entire second projection tile as soon as the ninth row survives
++    selection. Rows within a tile still pay for their own attention.
++    """
++
++    FIXED_MS = 149.0
++    EXTRA_TILE_MS = 82.0
++    ROW_MS_PER_KEY = 13.7 / 260353
++
++    def __init__(self):
++        super().__init__()
++        self.power = 1.2
++
++
+ class ConfidenceSizer:
+     """Sizes a verify from its draft block's confidences on text that drafts well.
+
+@@ -488,6 +552,7 @@ class ConfidenceSizer:
+         self.cheap_rows = bool(cheap_rows)
+         self.trusts_drafts = True
+         self.wide_tree = self.cheap_rows
++        self.tree_budget: TreeBudget | None = None
+         self._accepted = self.ACCEPTED_START
+         self._started: tuple | None = None
+         self._block: tuple | None = None
+@@ -611,6 +676,12 @@ class ConfidenceSizer:
+         )
+         self.trusts_drafts = self._accepted >= bars[self.trusts_drafts]
+         fills = self._accepted >= self.TREE_WIDE_FROM * self.base_depth
++        if isinstance(self.tree_budget, M6TreeBudget):
++            # Even a short chain must pay for a full tile on the ordered path.
++            # Use its other slots for branches. Grow a wide proposal once the
++            # recent accepted count covers the extra draft work.
++            self.trusts_drafts = True
++            fills = self._accepted >= self.READ_WIDE_UNTIL * self.base_depth
+         self.wide_tree = self.cheap_rows or fills
+         if self.reads:
+             share = self.READ_WIDE_UNTIL if self.wide_block else self.READ_WIDE_FROM
+@@ -730,6 +801,24 @@ class ConfidenceSizer:
+             known[1] += 1
+         else:
+             return None
++        if (
++            self.reads
++            and self.greedy
++            and not wide
++            and self.max_depth > self.base_depth >= 2
++            and depth == 1
++            and table[1][1] == self.READ_ROOM_SAMPLES
++        ):
++            # We probe two before one. A slow start can make two lose even
++            # with perfect drafts (three tokens against two). Give it one
++            # fresh probe window when the first measurements of one land.
++            two = table.get(2)
++            if (
++                two is not None
++                and two[1] == self.READ_ROOM_SAMPLES
++                and 2 * two[0] >= 3 * table[1][0]
++            ):
++                del table[2]
+         return ms
+
+     def _calibrate(self, shares, block) -> None:
+diff --git a/omlx/speculative/dflash/drafter.py b/omlx/speculative/dflash/drafter.py
+index e85dcc11a..9f6797604 100644
+--- a/omlx/speculative/dflash/drafter.py
++++ b/omlx/speculative/dflash/drafter.py
+@@ -3,6 +3,7 @@
+
+ from __future__ import annotations
+
++import logging
+ import time
+ from collections import OrderedDict
+ from collections.abc import Iterable, Sequence
+@@ -19,7 +20,14 @@ from ...patches.mlx_lm_mtp import batch_generator as bg
+ from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
+ from ...utils.gpu_timing import faster_on_this_gpu
+ from . import kernels, selection, variants
+-from .depth import ConfidenceSizer, DepthStats, DraftDepthController, SizerStats
++from .depth import (
++    ConfidenceSizer,
++    DepthStats,
++    DraftDepthController,
++    M6TreeBudget,
++    SizerStats,
++    TreeBudget,
++)
+ from .vocabulary import RECENT_TOKENS, DraftVocabulary
+
+ # Finished requests whose drafter context stays available for prefix hits.
+@@ -67,6 +75,16 @@ class _RowContext:
+     history: list[mx.array] = field(default_factory=list)
+     history_len: int = 0
+     history_end: int | None = None
++    # The end of the latest verified copy. Ordinary observations can
++    # advance end further while drafting is off.
++    copy_end: int | None = None
++
++
++@dataclass
++class _ReleasedContext:
++    history: list[mx.array]
++    end: int
++    copy_tail: tuple[mx.array, int] | None = None
+
+
+ @dataclass
+@@ -180,7 +198,7 @@ class DFlashDrafter:
+         self._uid_requests: dict[Any, str] = {}
+         # Contexts of rows the batch released, until the scheduler names
+         # their tokens, and of finished requests kept for prefix hits.
+-        self._released: OrderedDict[Any, tuple[list[mx.array], int]] = OrderedDict()
++        self._released: OrderedDict[Any, _ReleasedContext] = OrderedDict()
+         self._kept: OrderedDict[str, _KeptContext] = OrderedDict()
+         # Row order of the generation batch whose ordinary decode step is
+         # running, so a plain forward can be attributed to rows.
+@@ -229,7 +247,13 @@ class DFlashDrafter:
+     def _next_block(self, states, tree: bool = False) -> int:
+         block = self.block_size
+         if tree:
+-            return block if states[0].depth_sizer.wide_tree else self.fixed_block
++            sizer = states[0].depth_sizer
++            budget = getattr(sizer, "tree_budget", None)
++            if sizer.wide_tree or (
++                budget is not None and not isinstance(budget, M6TreeBudget)
++            ):
++                return block
++            return self.fixed_block
+         shared = any(getattr(state, "shares_rows", False) for state in states)
+         if self.reads_block:
+             if shared:
+@@ -286,7 +310,7 @@ class DFlashDrafter:
+         greedy = bool(bg._is_greedy(gen_batch))
+         stats = self._sizer_stats.setdefault(greedy, SizerStats())
+         offsets = bg._prompt_priming._row_offsets(gen_batch.prompt_cache, 1)
+-        return ConfidenceSizer(
++        sizer = ConfidenceSizer(
+             stats,
+             self.block_size - 1 if wide else depth,
+             self.fixed_block - 1,
+@@ -295,6 +319,35 @@ class DFlashDrafter:
+             reads=self.reads_block or not wide,
+             cheap_rows=self.fixed_block > _SHARED_BLOCK_ROWS,
+         )
++        model = getattr(gen_batch, "model", None)
++        host = getattr(model, "_language_model", model)
++        if (
++            greedy
++            and self.sizes_verify
++            and self.adaptive
++            and self.kind == "dflash2"
++            and (self.fixed_block, self.block_size) == (8, 16)
++            and hasattr(host, "ordered_verify")
++            and not is_nax_available()
++            and any(
++                hasattr(layer, "takes_simd_path") for layer in gen_batch.prompt_cache
++            )
++        ):
++            # _grows_tree still checks the ordered Glimmer shape and cache,
++            # a single greedy request and absence of logit processors.
++            measured = getattr(host, "uses_m6_tree_costs", None)
++            if measured is not None and measured(gen_batch.prompt_cache):
++                sizer.tree_budget = M6TreeBudget()
++            elif DepthStats.context_range(sizer.context) == DepthStats.CONTEXT_RANGES - 1:
++                sizer.tree_budget = TreeBudget()
++            else:
++                return sizer
++            logging.getLogger(__name__).info(
++                "Glimmer greedy tree budget enabled, context=%d, policy=%s",
++                sizer.context,
++                type(sizer.tree_budget).__name__,
++            )
++        return sizer
+
+     def _block_attention(
+         self, attn, queries, ring_keys, ring_values, block_keys, block_values, mask
+@@ -513,6 +566,23 @@ class DFlashDrafter:
+             self._queue(row, seed)
+         self._bound_pending(row)
+
++    def _release_context(self, row: _RowContext) -> _ReleasedContext | None:
++        if not row.history or row.history_end is None:
++            return None
++        saved = _ReleasedContext(row.history, row.history_end)
++        # A run of verified prompt copies can finish the request before
++        # draft() consumes their captured rows. Project that suffix once.
++        if row.pending and row.end is not None and row.end == row.copy_end:
++            hidden = (
++                row.pending[0]
++                if len(row.pending) == 1
++                else mx.concatenate(row.pending, axis=1)
++            )
++            tail = variants.project_context(self.model, hidden)
++            mx.async_eval(tail)
++            saved.copy_tail = (tail, row.end)
++        return saved
++
+     def release_request(
+         self,
+         request_id: str,
+@@ -532,12 +602,20 @@ class DFlashDrafter:
+             return
+         row = self._rows.get(uid)
+         if row is not None:
+-            released = (row.history, row.history_end) if row.history else None
++            released = self._release_context(row)
+         if released is None:
+             return
+-        history, end = released
+-        if end is None or end > len(tokens):
++        history, end = released.history, released.end
++        if end > len(tokens):
+             return
++        # A scheduler stop may have shortened the reply in the output queue.
++        if released.copy_tail is not None:
++            tail, copy_end = released.copy_tail
++            if copy_end <= len(tokens):
++                history = (
++                    [tail] if tail.shape[1] == self.ring_slots else [*history, tail]
++                )
++                end = copy_end
+         context = history[0] if len(history) == 1 else mx.concatenate(history, axis=1)
+         if int(context.shape[1]) > self.ring_slots:
+             context = mx.contiguous(context[:, -self.ring_slots :])
+@@ -586,8 +664,11 @@ class DFlashDrafter:
+                 continue
+             self._detach_cohort()
+             # Keep the context only while its request can still claim it.
+-            if row.history and uid in self._uid_requests:
+-                self._released[uid] = (row.history, row.history_end)
++            if uid in self._uid_requests:
++                saved = self._release_context(row)
++                if saved is None:
++                    continue
++                self._released[uid] = saved
+                 while len(self._released) > _RELEASED_ROWS:
+                     self._released.popitem(last=False)
+
+@@ -712,7 +793,10 @@ class DFlashDrafter:
+
+     def extend_context(self, state, captured) -> None:
+         """Queue committed rows as context without drafting a block."""
+-        self.seed(state.uid, captured)
++        if captured:
++            self.seed(state.uid, captured)
++            row = self._rows[state.uid]
++            row.copy_end = row.end
+
+     def adopt_predraft(self, state, count: int) -> None:
+         """Commit the queued block: ``count`` verify rows entered the context."""
+@@ -934,6 +1018,15 @@ class DFlashDrafter:
+         capacity = self.capacity
+         batch = len(rows)
+         block = self._next_block([state for state, *_ in rows], tree)
++        if self.kind == "dflash2" and (self.fixed_block, self.block_size) == (8, 16):
++            from ...patches import m6_layout
++
++            use_tiles = (
++                batch == 1
++                and block in (8, 16)
++                and all(sampler is None for *_, sampler in rows)
++            )
++            m6_layout.select(self.model, use_tiles, draft=True)
+         dtype = getattr(model, "context_dtype", None)
+         if dtype is None:
+             fc = model.encoder.fc if hasattr(model, "encoder") else model.fc
+@@ -1204,6 +1297,12 @@ class DFlashDrafter:
+             selector, draft_hidden
+         ):
+             select = selection.grow_tree if tree else selection.select_fused
++            options = {}
++            if (
++                tree
++                and getattr(rows[0][0].depth_sizer, "tree_budget", None) is not None
++            ):
++                options["ranked"] = True
+             proposals = select(
+                 selector,
+                 draft_hidden,
+@@ -1213,6 +1312,7 @@ class DFlashDrafter:
+                 post_softcap=self.post_softcap,
+                 valid_vocab_size=self.valid_vocab_size,
+                 rows=head_rows,
++                **options,
+             )
+         elif all(sampler is None for sampler in samplers):
+             if selector is not None:
+diff --git a/omlx/speculative/dflash/kernels.py b/omlx/speculative/dflash/kernels.py
+index fafd735e1..b6d73e54c 100644
+--- a/omlx/speculative/dflash/kernels.py
++++ b/omlx/speculative/dflash/kernels.py
+@@ -284,11 +284,12 @@ _TREE_SOURCE = (
+         for (int n = 0; n < N; ++n) size[n] = 1;
+         for (int n = N - 1; n > 0; --n) size[parent[n]] += size[n];
+         for (int n = 0; n < N; ++n) {
+-            int at = n ? next[parent[n]] : 0;
++            int at = Ranked ? n : (n ? next[parent[n]] : 0);
+             next[n] = at + 1;
+             if (n) next[parent[n]] += size[n];
+             path[n] = (1u << at) | (n ? path[parent[n]] : 0u);
+             tokens[at] = token[n];
++            reach[at] = chance[n];
+             depths[at] = depth[n];
+             paths[at] = path[n];
+             for (int o = 0; o < M; ++o) children[at * M + o] = child[n * M + o];
+@@ -312,8 +313,9 @@ def tree_kernel():
+     highest estimate anywhere in the tree: its parent's estimate times the chance that
+     the target picks it, which follows from its draft probability and draw order.
+
+-    Nodes are numbered depth first, a node's likeliest child first, so the likeliest
+-    path holds the first numbers. ``paths`` has one bit per node on a node's path.
++    Nodes are numbered depth first unless Ranked keeps growth order to let
++    a greedy verifier price each additional node. Both orders put every
++    parent before its children. ``paths`` has one bit per ancestor and node.
+     """
+     return mx.fast.metal_kernel(
+         name="omlx_dflash2_tree",
+@@ -334,6 +336,7 @@ def tree_kernel():
+             "children",
+             "ids",
+             "laws",
++            "reach",
+         ],
+         source=_TREE_SOURCE,
+     )
+diff --git a/omlx/speculative/dflash/selection.py b/omlx/speculative/dflash/selection.py
+index 01f1ad70d..75c0b4219 100644
+--- a/omlx/speculative/dflash/selection.py
++++ b/omlx/speculative/dflash/selection.py
+@@ -232,6 +232,7 @@ def grow_tree(
+     post_softcap: float | None = None,
+     valid_vocab_size: int | None = None,
+     rows=None,
++    ranked: bool = False,
+ ) -> list[tuple]:
+     """``select_fused`` with a tree of drafts, for one request."""
+     inputs = _selector_inputs(
+@@ -245,9 +246,15 @@ def grow_tree(
+         rows,
+     )
+     nodes, width = logits.shape[1] + 1, selector.top_k
++    ranked = ranked and samplers[0] is None
+     grown = tree_kernel()(
+         inputs=[*inputs, mx.random.uniform(shape=(nodes, width))],
+-        template=[("P", nodes - 1), ("R", inputs[4].shape[-1]), ("M", TREE_CHILDREN)],
++        template=[
++            ("P", nodes - 1),
++            ("R", inputs[4].shape[-1]),
++            ("M", TREE_CHILDREN),
++            ("Ranked", ranked),
++        ],
+         grid=(32 * width, 1, 1),
+         threadgroup=(32 * width, 1, 1),
+         output_shapes=[
+@@ -257,10 +264,23 @@ def grow_tree(
+             (nodes, TREE_CHILDREN),
+             (nodes, width),
+             (nodes, width),
++            (nodes,),
+         ],
+-        output_dtypes=[mx.int32, mx.int32, mx.uint32, mx.int32, mx.int32, mx.float32],
++        output_dtypes=[
++            mx.int32,
++            mx.int32,
++            mx.uint32,
++            mx.int32,
++            mx.int32,
++            mx.float32,
++            mx.float32,
++        ],
++    )
++    tree = DraftTree(
++        *grown[:6],
++        logits.shape[-1] if rows is None else rows.vocab,
++        reach=grown[6] if ranked else None,
+     )
+-    tree = DraftTree(*grown, logits.shape[-1] if rows is None else rows.vocab)
+     return [(tree.children[:1, :1], tree)]
+
+
+diff --git a/omlx/speculative/dflash/vocabulary.py b/omlx/speculative/dflash/vocabulary.py
+index eedff14b8..0007c4356 100644
+--- a/omlx/speculative/dflash/vocabulary.py
++++ b/omlx/speculative/dflash/vocabulary.py
+@@ -22,9 +22,9 @@ entries and the script-neutral ones outside every range. A token outside every
+ segment, or a selection that would cover most of the head anyway, scores the
+ whole head.
+
+-A group costs memory for its copy of the head rows. One script's group holds at
+-most ``_GROUP_MAX_ROWS`` rows, and the always scored segments together at most
+-``_SELECTION_MAX_VOCAB_SHARE`` of the head.
++A group costs memory for its copy of the head rows. Groups outside the leading
++script hold at most ``_GROUP_MAX_ROWS`` rows. When a large scattered group covers
++most of the vocabulary, gather the scores instead of copying the weights.
+ """
+
+ from __future__ import annotations
+@@ -281,16 +281,28 @@ def _list_tokens(tokenizer, vocab: int) -> tuple[list[str | None], list[int]] |
+     return None
+
+
++@dataclass(frozen=True)
++class _ScoreRows:
++    """Select logits for these ids from a tile-aligned prefix of the head."""
++
++    ids: mx.array
++    stop: int
++
++
++_Operand = tuple[mx.array, mx.array, mx.array] | _ScoreRows
++
++
+ @dataclass
+ class Selection:
+     """Head rows scored for one block.
+
+     ``operands`` are the packed weight, scales and biases of each run of rows
+-    and ``ids`` the token id of every logit column. ``pad`` columns of -inf
++    or the columns to select after projection. ``ids`` gives the token id of
++    every logit column. ``pad`` columns of -inf
+     follow the rows. ``first_use`` is True until a block scores the selection.
+     """
+
+-    operands: list[tuple[mx.array, mx.array, mx.array]]
++    operands: list[_Operand]
+     ids: mx.array
+     rows: int
+     pad: int
+@@ -313,7 +325,7 @@ class DraftVocabulary:
+         self._segments = segments
+         self._segment_of = segment_of
+         self._always = tuple(always)
+-        self._operands: dict[int, list[tuple[mx.array, mx.array, mx.array]]] = {}
++        self._operands: dict[int, list[_Operand]] = {}
+         self._selections: dict[tuple[int, ...], Selection | None] = {}
+
+     @classmethod
+@@ -380,26 +392,38 @@ class DraftVocabulary:
+             vocab=self.vocab,
+         )
+
+-    def _segment_operands(
+-        self, index: int
+-    ) -> list[tuple[mx.array, mx.array, mx.array]]:
++    def _segment_operands(self, index: int) -> list[_Operand]:
+         cached = self._operands.get(index)
+         if cached is not None:
+             return cached
+         segment = self._segments[index]
+         arrays = (self.head.weight, self.head.scales, self.head.biases)
++        operands: list[_Operand] = []
+         if segment.ids is None:
+             cuts = [slice(segment.start, segment.stop)]
+         else:
+             rows = mx.array(segment.ids)
+-            arrays = tuple(mx.take(array, rows, axis=0) for array in arrays)
+             whole_tiles = segment.rows // _KERNEL_TILE_ROWS * _KERNEL_TILE_ROWS
+-            cuts = [slice(0, whole_tiles), slice(whole_tiles, segment.rows)]
+-        operands = [
++            # A scattered majority would keep a second copy of most weights.
++            # Keep the short final tile on its original matmul, since moving
++            # those rows to a wide projection can change their rounding.
++            if (
++                whole_tiles > _GROUP_MAX_ROWS
++                and whole_tiles * 2 > self._segment_of.size
++            ):
++                stop = _tile_ceil(int(segment.ids[whole_tiles - 1]) + 1)
++                operands.append(_ScoreRows(rows[:whole_tiles], stop))
++                rows = rows[whole_tiles:]
++                cuts = [slice(0, segment.rows - whole_tiles)]
++            else:
++                cuts = [slice(0, whole_tiles), slice(whole_tiles, segment.rows)]
++            if rows.size:
++                arrays = tuple(mx.take(array, rows, axis=0) for array in arrays)
++        operands.extend(
+             tuple(array[cut] for array in arrays)
+             for cut in cuts
+             if cut.stop > cut.start
+-        ]
++        )
+         self._operands[index] = operands
+         return operands
+
+@@ -415,8 +439,8 @@ class DraftVocabulary:
+         The rows are scaled by ``multiplier`` and then soft-capped at ``softcap``.
+         """
+         head = self.head
+-        parts = [
+-            matrix_rows_qmm.quantized_matmul(
++        def score(weight, scales, biases):
++            return matrix_rows_qmm.quantized_matmul(
+                 hidden,
+                 weight,
+                 scales,
+@@ -425,8 +449,18 @@ class DraftVocabulary:
+                 bits=head.bits,
+                 mode=head.mode,
+             )
+-            for weight, scales, biases in selection.operands
+-        ]
++
++        parts = []
++        for part in selection.operands:
++            if isinstance(part, _ScoreRows):
++                logits = matrix_rows_qmm.indexed_logits(hidden, head, part.ids)
++                if logits is None:
++                    n = part.stop
++                    full = score(head.weight[:n], head.scales[:n], head.biases[:n])
++                    logits = mx.take(full, part.ids, axis=-1)
++                parts.append(logits)
++            else:
++                parts.append(score(*part))
+         logits = mx.concatenate(parts, axis=-1) * multiplier
+         if softcap:
+             logits = mx.tanh(logits / softcap) * softcap

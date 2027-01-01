@@ -1,0 +1,17 @@
+{
+  "memory": {
+    "prefill_memory_guard": true,
+    "memory_guard_tier": "aggressive",
+    "memory_guard_custom_ceiling_gb": 0
+  },
+  "scheduler": {
+    "max_concurrent_requests": 1,
+    "chunked_prefill": false,
+    "prefill_priority": "context"
+  },
+  "cache": {
+    "enabled": true,
+    "ssd_cache_max_size": "auto",
+    "hot_cache_max_size": "0"
+  }
+}

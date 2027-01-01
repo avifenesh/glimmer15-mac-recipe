@@ -1,0 +1,30 @@
+{
+  "wheels": "https://github.com/avifenesh/omlx/releases/download/glimmer15-recipe-4",
+  "r9": {
+    "base": "7c75ca6aca7a6b1f3b6abefaa29e199a911f692e",
+    "archive": "dbcd2bcc5d49323e87d1fa2b89558cea9d0377544339cce0e11c7d172fce1214",
+    "tree": "aae00b13291a9b471ed78c07292299a781833cd1e625417a9e94f205101b2f86",
+    "patches": [
+      "r9.patch"
+    ]
+  },
+  "long": {
+    "base": "5883092a15e1fe3350fd14203a86d7b0daf5e2a9",
+    "archive": "7a787a5e6b38868fcfadc3492b6f9e64843b9f80fdee3c42848613397d0766c5",
+    "tree": "24838ab93bf89c7233378e76c439114c88dbce4de838548904b58480a3e36a7e",
+    "patches": [
+      "r9.patch",
+      "long.patch"
+    ]
+  },
+  "models": {
+    "models/glimmer15": {
+      "repo": "Avifenesh/Muse-Glimmer-1.5-30B-oQ4e-24GB-MLX",
+      "revision": "9dd0be7dcc3e98e4a1e88b5fd518a9c0d045d9be"
+    },
+    "drafter": {
+      "repo": "Avifenesh/Muse-Glimmer-1.5-30B-INT4-assistant-MLX-g128",
+      "revision": "dd29071163f1d1a01edbdd477341e4d6845cb3dc"
+    }
+  }
+}

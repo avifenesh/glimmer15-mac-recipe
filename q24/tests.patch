@@ -1,0 +1,1750 @@
+diff --git a/tests/test_engine_pool.py b/tests/test_engine_pool.py
+index 1f1aab22b..d71278565 100644
+--- a/tests/test_engine_pool.py
++++ b/tests/test_engine_pool.py
+@@ -1079,6 +1079,26 @@ class TestQwenCpuShareMemoryEstimate:
+         assert effective.deepseek_v41_engram_ssd_offload is True
+         assert signature["deepseek_v41_engram_ssd_offload"] == "True"
+
++    def test_glimmer_vision_on_demand_preserves_image_allowance(self, tmp_path):
++        entry = EngineEntry(
++            model_id="glimmer",
++            model_path=str(tmp_path),
++            model_type="vlm",
++            engine_type="vlm",
++            config_model_type="muse_glimmer",
++            estimated_size=1000,
++            text_only_size=700,
++        )
++        pool = _make_pool()
++        pool._entries[entry.model_id] = entry
++        settings = ModelSettings()
++        original = pool._engine_runtime_signature(entry.model_id, settings)
++        settings.vision_encoder_on_demand = True
++        assert pool._engine_runtime_signature(entry.model_id, settings) != original
++        assert pool._entry_runtime_resident_size(entry, settings) == 1000
++        settings.skip_vision_encoder = True
++        assert pool._entry_runtime_resident_size(entry, settings) == 700
++
+     def test_v41_ced_setting_changes_engine_signature(self, tmp_path):
+         from omlx.model_settings import ModelSettings
+
+diff --git a/tests/integration/test_e2e_streaming.py b/tests/integration/test_e2e_streaming.py
+index 2283f1756..b3832ec0e 100644
+--- a/tests/integration/test_e2e_streaming.py
++++ b/tests/integration/test_e2e_streaming.py
+@@ -5890,8 +5890,15 @@ def test_responses_namespace_tool_continuation(
+     captured.clear()
+     second = client.post("/v1/responses", json=payload)
+     assert second.status_code == 200, second.text
++    request_messages = next(
++        messages
++        for messages in reversed(captured)
++        if any(
++            message.get("content") == "Search both sources." for message in messages
++        )
++    )
+     history = [
+-        call for message in captured[-1] for call in message.get("tool_calls", [])
++        call for message in request_messages for call in message.get("tool_calls", [])
+     ]
+     # Removing the flat collision changes the current wire name.
+     assert [call["function"]["name"] for call in history] == [
+diff --git a/tests/test_affine4.py b/tests/test_affine4.py
+index 2bbc7b941..cdb718b9c 100644
+--- a/tests/test_affine4.py
++++ b/tests/test_affine4.py
+@@ -535,6 +535,101 @@ def test_final_layer_prefill_output_stays_lazy(monkeypatch):
+     assert mx.array_equal(lazy, eager).item()
+
+
++@pytest.mark.parametrize("codec_class", [Affine4Codec, Affine8Codec])
++def test_short_portable_dequantize_without_code_buffer(monkeypatch, codec_class):
++    if mx.default_device() != mx.gpu:
++        pytest.skip("Metal fallback")
++    codec = codec_class(128)
++    raw = codec.quantize(random((2, 3, 257, 128), seed=19))
++    state = TurboQuantMSEState(raw.norms[:, ::2], raw.indices[:, ::2])
++    expected = codec._codes(state) * state.norms[..., None]
++
++    def full_buffer(*args):
++        pytest.fail("unpacked all codes before applying scales")
++
++    monkeypatch.setattr(affine4, "_dequantize_rotated_kernel", lambda *a: None)
++    monkeypatch.setattr(codec, "_codes", full_buffer)
++    close(codec.dequantize_rotated(state), expected, 0, 0)
++
++
++@pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
++@pytest.mark.parametrize("rows", [1, 2, 4])
++def test_short_fallback_bounds_unpacked_heads(monkeypatch, cache_class, rows):
++    dim, tokens, heads = 128, 257, 3
++    cache = cache_class()
++    cache.update_and_fetch(
++        random((1, heads, tokens, dim), mx.bfloat16),
++        random((1, heads, tokens, dim), mx.bfloat16, 1),
++    )
++    q = random((1, heads * 4, rows, dim), mx.bfloat16, 2)
++    mask = random((1, heads * 4, rows, tokens), seed=3) > 0
++    sinks = random((heads * 4,), seed=4)
++    expected = dense(cache, q, mask, sinks)
++    monkeypatch.setattr(affine4, "_native_attention", lambda *a, **kw: None)
++    monkeypatch.setattr(affine4, "_MAX_SCORE_ELEMENTS", 2 * 2 * dim * tokens)
++    original = Affine4Codec.dequantize_rotated
++    unpacked = []
++    retired = []
++    sync = mx.synchronize
++
++    def count(self, state, *args):
++        unpacked.append(state.indices.shape[1])
++        return original(self, state, *args)
++
++    def retire(*args, **kwargs):
++        sync(*args, **kwargs)
++        retired.append(len(unpacked))
++
++    monkeypatch.setattr(mx, "synchronize", retire)
++    monkeypatch.setattr(Affine4Codec, "dequantize_rotated", count)
++    actual = cache.attention(q, scale=dim**-0.5, mask=mask, sinks=sinks)
++    close(actual, expected, atol=1e-2)
++    assert unpacked == [2, 2, 1, 1]
++    if mx.default_device() == mx.gpu:
++        assert 2 in retired and 4 in retired
++
++
++def test_short_fallback_masked_groups_use_only_their_query_heads(monkeypatch):
++    dim, tokens = 128, 257
++    cache = Affine8KVCache()
++    cache.update_and_fetch(
++        random((1, 2, tokens, dim), mx.bfloat16),
++        random((1, 2, tokens, dim), mx.bfloat16, 1),
++    )
++    q = random((1, 32, 4, dim), mx.bfloat16, 2)
++    mask = mx.arange(tokens)[None, None, None, :] >= 7
++    expected = dense(cache, q, mask)
++    monkeypatch.setattr(affine4, "_native_attention", lambda *a, **kw: None)
++    monkeypatch.setattr(affine4, "_MAX_SCORE_ELEMENTS", 2 * dim * tokens)
++    widths = []
++    original = mx.fast.scaled_dot_product_attention
++
++    def record(q, k, v, **kwargs):
++        widths.append((q.shape[1], k.shape[1], v.shape[1]))
++        return original(q, k, v, **kwargs)
++
++    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", record)
++    actual = cache.attention(q, scale=dim**-0.5, mask=mask)
++    close(actual, expected, atol=1e-2)
++    assert widths == [(16, 1, 1), (16, 1, 1)]
++
++
++@pytest.mark.parametrize("extra", ["query", "mask", "sink"])
++def test_short_fallback_rejects_extra_heads_before_slicing(monkeypatch, extra):
++    dim, tokens = 64, 257
++    cache = Affine4KVCache()
++    cache.update_and_fetch(
++        random((1, 2, tokens, dim)), random((1, 2, tokens, dim), seed=1)
++    )
++    q = random((1, 9 if extra == "query" else 8, 2, dim), seed=2)
++    mask = mx.ones((1, 9, 2, tokens), mx.bool_) if extra == "mask" else None
++    sinks = mx.zeros((9,)) if extra == "sink" else None
++    monkeypatch.setattr(affine4, "_native_attention", lambda *a, **kw: None)
++    monkeypatch.setattr(affine4, "_MAX_SCORE_ELEMENTS", 2 * dim * tokens)
++    with pytest.raises(ValueError):
++        mx.eval(cache.attention(q, scale=dim**-0.5, mask=mask, sinks=sinks))
++
++
+ @pytest.mark.parametrize(
+     "heads,tokens,rows,evaluated",
+     [(2, 100, 9, []), (4, 255, 1, []), (5, 255, 1, [1, 1])],
+@@ -1316,6 +1411,56 @@ def test_tree_rows_match_their_paths_as_chains(
+             assert mx.array_equal(state.indices, reference.indices).item()
+
+
++@pytest.mark.parametrize("rows", [False, True])
++def test_unseen_values_cannot_change_packed_attention(monkeypatch, rows):
++    _rows_kernel_launches(monkeypatch, rows)
++    queries = random((2, 32, 1, 128), mx.bfloat16, 1)
++    keys = random((1, 2, 256, 128), mx.bfloat16, 2)
++    values = random(keys.shape, mx.bfloat16, 3)
++    spans = mx.array([[0, 253, 0, 0], [0, 256, 0, 2]], dtype=mx.int32)
++
++    def attend(v):
++        cache = Affine8KVCache()
++        cache.update_and_fetch(keys, v)
++        return affine4._native_attention(
++            cache, queries, *cache.state, 128**-0.5, None, spans=spans
++        )
++
++    expected = attend(values)
++    changed = mx.where(mx.arange(256)[:, None] == 254, values * 103, values)
++    assert mx.array_equal(attend(changed), expected)
++
++
++@pytest.mark.parametrize("end", [12, 1021, 2048])
++def test_packed_greedy_matches_contiguous_path(monkeypatch, end):
++    from omlx.patches.mlx_lm_mtp import packed_rows
++
++    if affine4.is_nax_available():
++        _rows_kernel_launches(monkeypatch, True)
++    elif not mx.metal.is_available() or not affine4._simd_lanes_as_assumed():
++        pytest.skip("Ordered paths require TensorOps or simdgroup matrices")
++    tree = TreeLayout(mx.array([0, 1, 1, 2]), mx.array([1, 3, 5, 13], mx.uint32))
++    q = random((16, 32, 1, 128), mx.bfloat16, 7)
++    k, v = (random((1, 2, end + 16, 128), mx.bfloat16, seed) for seed in [8, 9])
++    v[:, :, end + 1] *= 100
++
++    def last(branch):
++        cache = Affine8KVCache()
++        cache.update_and_fetch(k[:, :, :end], v[:, :, :end])
++        width = 16 if branch or affine4.is_nax_available() else 8
++        layout = packed_rows.PathRows(width, tree if branch else None)
++        ids = mx.arange(16) if branch else mx.array([0, 2, 3] + [0] * (width - 3))
++        cache.open_rows(width)
++        keys, values = cache.append_rows(
++            *(mx.take(x[0], end + ids, axis=1).swapaxes(0, 1) for x in (k, v)), layout
++        )
++        spans = layout.spans((0,), (end,), None)
++        out = cache.attend_path(q[ids], keys, values, 128**-0.5, spans, layout)
++        return out[3 if branch else 2]
++
++    assert mx.array_equal(last(True), last(False))
++
++
+ @pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
+ def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
+     monkeypatch.setattr(Scheduler, "_prefill_peak_target", lambda self: 0)
+@@ -1337,3 +1482,36 @@ def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
+     for got, want in zip(cache.state, ref.state):
+         for a, b in zip(got, want):
+             assert mx.array_equal(a, b)
++
++
++@pytest.mark.parametrize("kind", ["affine8", "affine4", "dense"])
++@pytest.mark.parametrize("rows", [1, 2])
++def test_cached_keys_release_unread_position_graph(kind, rows):
++    import io
++
++    if kind == "dense":
++        from mlx_vlm.models import cache as vlm_cache
++
++        caches = []
++        for row in range(rows):
++            single = vlm_cache.KVCache()
++            x = mx.ones((1, 2, 3 + row, 128), mx.bfloat16)
++            single.update_and_fetch(x, x)
++            caches.append(single)
++        cache = vlm_cache.BatchKVCache.merge(caches)
++    else:
++        cls = BatchAffine8KVCache if kind == "affine8" else BatchAffine4KVCache
++        cache = cls([0] * rows)
++    for _ in range(16):
++        x = mx.ones((rows, 2, 9, 128), mx.bfloat16)
++        result = cache.update_and_fetch(x, x)
++        if kind == "dense":
++            mx.eval(result)
++        else:
++            mx.eval(cache.keys, cache.values)
++        cache.trim(5)
++    graph = io.StringIO()
++    mx.export_to_dot(graph, cache.offset)
++    assert graph.getvalue().count("Add") <= 1
++    initial = [3 + i for i in range(rows)] if kind == "dense" else [0] * rows
++    assert cache.offset.tolist() == [n + 64 for n in initial]
+diff --git a/tests/test_batched_engine.py b/tests/test_batched_engine.py
+index 22be34a61..1063e0e2d 100644
+--- a/tests/test_batched_engine.py
++++ b/tests/test_batched_engine.py
+@@ -1163,6 +1163,44 @@ class TestBatchedEngineSpecPrefillForwarding:
+         call_kwargs = engine._engine.generate.call_args.kwargs
+         assert "generation_prompt_text" not in call_kwargs
+
++    @pytest.mark.asyncio
++    async def test_generation_prompt_probe_renders_request_tools(self):
++        """Templates that keep the prompt only with tools report persists=True."""
++        from omlx.engine.batched import BatchedEngine
++
++        engine = BatchedEngine(model_name="test-model")
++        engine._loaded = True
++        engine._model_settings = SimpleNamespace(specprefill_enabled=False)
++        engine._preprocess_messages = lambda m: m
++        engine._tokenizer = MagicMock()
++        engine._engine = SimpleNamespace(
++            generate=AsyncMock(return_value=self._fake_output())
++        )
++
++        def fake_template(msgs, tools=None, *args, **kwargs):
++            header = "<|im_start|>assistant\n\n"
++            if any(m["role"] == "assistant" for m in msgs):
++                # DeepSeek V4.1 drops earlier reasoning unless tools are set.
++                think = "\n" if tools else ""
++                return "PROMPT<|im_start|>assistant\n" + think + "reply<|im_end|>"
++            if kwargs.get("add_generation_prompt") is False:
++                return "PROMPT"
++            return "PROMPT" + header
++
++        engine._apply_chat_template = fake_template
++        tools = [{"type": "function", "function": {"name": "read_file"}}]
++        messages = [{"role": "user", "content": "hi"}]
++
++        await engine.chat(messages, tools=tools)
++        call_kwargs = engine._engine.generate.call_args.kwargs
++        assert call_kwargs["generation_prompt_text"] == "<|im_start|>assistant\n\n"
++        assert call_kwargs["generation_prompt_persists"] is True
++
++        engine._generation_prompt_cache.clear()
++        await engine.chat(messages)
++        call_kwargs = engine._engine.generate.call_args.kwargs
++        assert call_kwargs["generation_prompt_persists"] is False
++
+     @pytest.mark.asyncio
+     async def test_chat_forwards_system_prefix_ids_once_seen(self):
+         """A repeated system block reaches the engine as its rendered token ids."""
+diff --git a/tests/test_boundary_snapshot_store.py b/tests/test_boundary_snapshot_store.py
+index 891b12b37..da71a2228 100644
+--- a/tests/test_boundary_snapshot_store.py
++++ b/tests/test_boundary_snapshot_store.py
+@@ -152,6 +152,19 @@ class TestBoundarySnapshotSSDStore:
+         assert state[0].shape == (1, 3, 16)
+         assert state[1].shape == (1, 4, 8, 12)
+
++    def test_snapshot_mapping_failure_keeps_original_format(self):
++        from unittest.mock import patch
++
++        extracted = _make_extracted()
++        expected, metadata = self.store._serialize_extracted(extracted, "edge", 2048)
++        with patch("omlx.cache.boundary_snapshot_store.mmap") as mapping:
++            mapping.mmap.side_effect = OSError("out of mappings")
++            actual, fallback = self.store._serialize_extracted(extracted, "edge", 2048)
++        mapping.mmap.assert_called_once()
++        assert all(isinstance(entry[0], bytes) for entry in actual.values())
++        assert actual == expected
++        assert fallback == metadata
++
+     def test_has_returns_true_after_save(self):
+         self.store.save("req-1", 2048, [MagicMock()], _mock_extract_cache_states)
+         assert self.store.has("req-1", 2048)
+@@ -641,6 +654,36 @@ class TestBoundarySnapshotSSDStore:
+
+         assert not self.store._request_dir("req-1").exists()
+
++    def test_discard_deletes_a_written_snapshot_and_leaves_one_in_flight(self):
++        import threading
++        from unittest.mock import patch
++
++        self.store.save("req-1", 1024, [MagicMock()], _mock_extract_cache_states)
++        written = self._wait_for_disk(self.store, "req-1", 1024)
++        self.store.discard("req-1", 1024)
++        assert not written.exists()
++        assert not self.store.has("req-1", 1024)
++
++        release_writer = threading.Event()
++        processed = threading.Event()
++        process_item = self.store._process_write_item
++
++        def held_item(item):
++            assert release_writer.wait(timeout=5.0)
++            try:
++                return process_item(item)
++            finally:
++                processed.set()
++
++        with patch.object(self.store, "_process_write_item", side_effect=held_item):
++            self.store.save("req-1", 2048, [MagicMock()], _mock_extract_cache_states)
++            self.store.discard("req-1", 2048)
++            release_writer.set()
++            assert processed.wait(timeout=5.0)
++
++        assert self.store._file_path("req-1", 2048).is_file()
++        assert self.store.has("req-1", 2048)
++
+     def test_cleanup_all_drains_queue(self):
+         """cleanup_all() should leave the snapshot directory empty no
+         matter where the writer thread was in its processing cycle.
+diff --git a/tests/test_dflash_batched.py b/tests/test_dflash_batched.py
+index 4c3df376f..0fc3cd425 100644
+--- a/tests/test_dflash_batched.py
++++ b/tests/test_dflash_batched.py
+@@ -699,6 +699,61 @@ def test_finished_request_keeps_context_at_its_fed_end():
+     assert (kept.end, kept.context.shape[1]) == (8, 8)
+
+
++@pytest.mark.parametrize("release_first", [False, True])
++@pytest.mark.parametrize("tail", [3, 19])
++def test_copy_tail_reused_by_next_request(release_first, tail):
++    """The last verified copy can outlive the last call to draft()."""
++    drafter = _tiny_muse_drafter()
++    drafter._window_size = WINDOW
++    end = 8 + tail
++    raw = _captured(end + 1, seed=51)
++    tokens = list(range(100, 100 + end))
++
++    def rows(lo, hi):
++        return [layer[:, lo:hi] for layer in raw]
++
++    drafter.seed_request("a", rows(0, 7), position=0)
++    drafter.bind_uid("a", 1)
++    _draft_one(drafter, 1, rows(7, 8), 5)
++    for start in range(8, end, 3):
++        drafter.extend_context(SimpleNamespace(uid=1), rows(start, min(end, start + 3)))
++    if release_first:
++        drafter.release([1])
++    drafter.release_request("a", tokens)
++    if not release_first:
++        drafter.release([1])
++
++    assert drafter.prepare_request("wrong", tokens[:-1] + [0], end) == 0
++    assert drafter.prepare_request("past", tokens + [1], end + 1) == 0
++    n = min(end, drafter.ring_slots)
++    assert drafter.prepare_request("b", tokens + [1], end) == n
++    context, start = drafter._request_restored["b"]
++    assert start == end - n
++    reference = drafter.model.encoder(mx.concatenate(rows(start, end), axis=-1))
++    assert mx.allclose(context, reference, atol=1e-5)
++    drafter.bind_uid("b", 2)
++    restored = _draft_one(drafter, 2, rows(end, end + 1), 7)
++    fresh = _tiny_muse_drafter()
++    fresh._window_size = WINDOW
++    fresh.seed(9, rows(0, end))
++    assert restored == _draft_one(fresh, 9, rows(end, end + 1), 7)
++    assert not drafter._released
++
++
++def test_copy_tail_omitted_when_request_stops_before_its_end():
++    """Only the preceding projection is known to belong to the shorter reply."""
++    drafter = _tiny_drafter()
++    drafter.seed_request("a", _captured(7, seed=52), position=0)
++    drafter.bind_uid("a", 1)
++    _draft_one(drafter, 1, _captured(1, seed=53), 5)
++    drafter.extend_context(SimpleNamespace(uid=1), _captured(4, seed=54))
++    drafter.release([1])
++    tokens = list(range(10))
++    drafter.release_request("a", tokens)
++    assert drafter.prepare_request("b", tokens, 10) == 0
++    assert drafter.prepare_request("c", tokens, 8) == 8
++
++
+ def test_released_context_is_dropped_once_its_request_is_gone():
+     """A row the batch removes after its request finished, or a request that
+     finishes without tokens, leaves no released context behind."""
+@@ -1020,6 +1075,87 @@ class _Selector(nn.Module):
+         self.hidden_projection = nn.Linear(hidden, rank, bias=False)
+
+
++def test_long_tree_pays_for_the_next_attention_row():
++    from omlx.speculative.dflash.depth import TreeBudget
++
++    budget = TreeBudget()
++    # The root contributes a guaranteed output. A ninth row moves every
++    # projection to the wider tile even if the ninth proposal is likely.
++    assert budget.choose([1.0] * 9, 260353)[0] == 8
++    assert budget.choose([1.0] * 16, 260353)[0] == 16
++    assert budget.choose([1.0, 0.85, 0.2, 0.01], 260353)[0] == 2
++    before = budget.power
++    _, expected = budget.choose([1.0, 0.7, 0.6, 0.5], 260353)
++    budget.note(expected, 0)
++    assert budget.power > before
++    assert TreeBudget().power == before
++
++
++def test_tree_costs_only_apply_to_long_greedy_glimmer_blocks(monkeypatch):
++    from omlx.speculative.dflash import drafter
++
++    model = _tiny_drafter().model
++    reader = dd.DFlashDrafter(
++        model, block_size=8, sized_block=16, sizes_verify=True, source_path="tiny"
++    )
++    host = SimpleNamespace(ordered_verify=lambda cache: True)
++    batch = SimpleNamespace(
++        model=host,
++        samplers=[None],
++        fallback_sampler=None,
++        prompt_cache=[SimpleNamespace(takes_simd_path=lambda: True)],
++    )
++    context = [33081]
++    monkeypatch.setattr(drafter.bg._prompt_priming, "_row_offsets", lambda *_: context)
++    monkeypatch.setattr(drafter, "is_nax_available", lambda: False)
++    assert reader.depth_sizer(batch, reader.depth).tree_budget is None
++    context[0] = 243144
++    sizer = reader.depth_sizer(batch, reader.depth)
++    assert sizer.tree_budget is not None
++    assert reader._next_block([SimpleNamespace(depth_sizer=sizer)], tree=True) == 16
++    batch.samplers = [make_sampler(temp=1.0, top_k=16)]
++    assert reader.depth_sizer(batch, reader.depth).tree_budget is None
++    batch.samplers = [None]
++    monkeypatch.setattr(drafter, "is_nax_available", lambda: True)
++    assert reader.depth_sizer(batch, reader.depth).tree_budget is None
++
++
++@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
++def test_ranked_tree_trims_only_complete_subtrees():
++    from omlx.patches.mlx_lm_mtp.draft_tree import TreeStep
++
++    mx.random.seed(841)
++    selector = _Selector(VOCAB, 64, HIDDEN)
++    hidden = mx.random.normal((1, 15, HIDDEN))
++    logits = mx.random.normal((1, 15, VOCAB))
++    args = (selector, hidden, logits, mx.array([3], dtype=mx.int32))
++    tree = selection.grow_tree(*args, [None], ranked=True)[0][1]
++    reach = tree.reach.tolist()
++    assert reach[0] == 1.0 and reach == sorted(reach, reverse=True)
++
++    # Every leading subset keeps all ancestors, including when growth
++    # switches from one branch to a more likely sibling.
++    paths = tree.paths.tolist()
++    assert all(path.bit_length() == i + 1 for i, path in enumerate(paths))
++    for width in (2, 4, 7, 8, 9, 15, 16):
++        step = TreeStep(tree, width)
++        assert step.layout.total == width
++        assert step.tokens.tolist() == tree.tokens[:width].tolist()
++        target = mx.random.normal((1, width, VOCAB))
++        step.settle(target, None)
++        slots, _ = step.kept_rows()
++        assert sum(1 << i for i in slots) == paths[slots[-1]]
++
++    # The sampled verifier still gets the original tree and proposal law.
++    sampler = make_sampler(temp=1.0, top_p=0.95, top_k=16)
++    mx.random.seed(355)
++    stock = selection.grow_tree(*args, [sampler])[0][1]
++    mx.random.seed(355)
++    same = selection.grow_tree(*args, [sampler], ranked=True)[0][1]
++    assert same.reach is None
++    assert all(mx.array_equal(x, y) for x, y in zip(stock.arrays(), same.arrays()))
++
++
+ def test_fused_selector_matches_candidate_sampling():
+     """One-launch selector: q equals ``_sample_candidates`` on the same path."""
+     from omlx.utils.sampling import make_sampler, top_k_indices
+@@ -1139,6 +1275,67 @@ def test_draft_vocabulary_scores_the_selected_rows_of_the_head(monkeypatch):
+     assert mx.all(capped[..., rows.rows :] == -float("inf")).item()
+
+
++@pytest.mark.parametrize("padding", [0, 512])
++def test_draft_vocabulary_does_not_copy_a_large_leading_group(monkeypatch, padding):
++    # Latin spans most of this head, but never forms one dense range.
++    scripts = ["latin", "greek", "latin", "hebrew", "latin"] * 12000
++    first_added = len(scripts)
++    scripts += [None] * 96
++    head = nn.QuantizedLinear(
++        128, len(scripts) + padding, bias=False, group_size=64, bits=4
++    )
++    mx.eval(head.parameters())
++    vocab = vocabulary.DraftVocabulary(
++        head, *vocabulary.plan_segments(scripts, first_added)
++    )
++    hidden = mx.random.normal((1, 4, 128))
++    limit = vocabulary._GROUP_MAX_ROWS
++    take = mx.take
++
++    def trace(a, indices, axis=None, **kwargs):
++        if axis == 0 and a.ndim == 2 and a.shape[0] == head.weight.shape[0]:
++            assert indices.size <= limit
++        return take(a, indices, axis=axis, **kwargs)
++
++    monkeypatch.setattr(mx, "take", trace)
++    rows = vocab.select([[0, 2], [4]])
++    assert limit < rows.rows < len(scripts)
++    assert int(rows.ids[: rows.rows].max().item()) == len(scripts) - 1
++    assert vocab.select([[4]]) is rows
++    assert vocab.select([[0, 1, 3]]) is None
++    logits = vocab.logits(hidden, rows, 2.0, softcap=3.0)
++    expected = mx.tanh(head(hidden)[..., rows.ids[: rows.rows]] * 2.0 / 3.0) * 3.0
++    assert mx.allclose(logits[..., : rows.rows], expected, atol=1e-4)
++    assert rows.pad and mx.all(logits[..., rows.rows :] == -float("inf")).item()
++
++
++def test_draft_vocabulary_uses_indexed_projection_for_complete_tiles(monkeypatch):
++    scripts = ["latin", "arabic", "latin"] * 20032
++    head = nn.QuantizedLinear(128, len(scripts), bias=False, group_size=64, bits=4)
++    vocab = vocabulary.DraftVocabulary(
++        head, *vocabulary.plan_segments(scripts, len(scripts))
++    )
++    hidden = mx.random.normal((1, 7, 128))
++    calls = []
++
++    def project(x, projection, ids):
++        calls.append(ids.size)
++        return mx.take(projection(x), ids, axis=-1)
++
++    monkeypatch.setattr(
++        vocabulary.matrix_rows_qmm, "indexed_logits", project, raising=False
++    )
++    selection = vocab.select([[0, 2]])
++    logits = vocab.logits(hidden, selection)
++    assert calls == [40064]
++    assert selection.rows == 40064
++    assert mx.array_equal(
++        logits[..., : selection.rows],
++        head(hidden)[..., selection.ids[: selection.rows]],
++    ).item()
++    assert mx.all(logits[..., selection.rows :] == -float("inf")).item()
++
++
+ def test_draft_vocabulary_leaves_padded_head_rows_unscored(monkeypatch):
+     monkeypatch.setattr(vocabulary, "_GROUP_MAX_ROWS", 3000)
+     scripts, first_added = _scattered_scripts()
+diff --git a/tests/test_gdn_sidecar_index.py b/tests/test_gdn_sidecar_index.py
+index e15f0ef45..aec3cd969 100644
+--- a/tests/test_gdn_sidecar_index.py
++++ b/tests/test_gdn_sidecar_index.py
+@@ -386,9 +386,12 @@ def test_sidecar_and_main_block_share_global_lru_budget(
+     import shutil
+
+     cache_dir = tmp_path / "cache"
+-    monkeypatch.setattr(
+-        shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(1000, 976, 24)
+-    )
++
++    def disk_usage(_path):
++        used = sum(f.stat().st_size for f in cache_dir.rglob("*.safetensors"))
++        return shutil._ntuple_diskusage(1000, 976 + used, 24 - used)
++
++    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+     manager = _make_manager(cache_dir, max_size=12, auto_size=auto_size)
+     signature = "signature-v1"
+     first_source = b"first"
+diff --git a/tests/test_glimmer_draft_layout.py b/tests/test_glimmer_draft_layout.py
+new file mode 100644
+index 000000000..1de53a439
+--- /dev/null
++++ b/tests/test_glimmer_draft_layout.py
+@@ -0,0 +1,60 @@
++"""The optional DFlash2 proposal layout must also release safely on a mixed server."""
++
++from types import SimpleNamespace
++
++import mlx.core as mx
++import pytest
++from mlx import nn
++from omlx.patches import m6_layout, qwen35_verify_qmm
++from omlx.patches.m6_layout import ProposalLinear
++
++
++def proposal_model(monkeypatch):
++    if not m6_layout._hardware():
++        pytest.skip("requires the virtual M6 simdgroup path")
++    monkeypatch.setattr(m6_layout, "_DRAFT_SHAPES", (("mlp", "gate_proj", 128, 1024),))
++    parts = []
++    for _ in range(5):
++        layer = nn.QuantizedLinear(1024, 128, bias=False, group_size=128, bits=4)
++        layer.scales = layer.scales.astype(mx.bfloat16)
++        layer.biases = layer.biases.astype(mx.bfloat16)
++        layer.eval()
++        parts.append(SimpleNamespace(mlp=SimpleNamespace(gate_proj=layer)))
++    return SimpleNamespace(layers=parts, lm_head=object())
++
++
++def test_proposal_is_reversible_and_leaves_the_target_head_alone(monkeypatch):
++    model = proposal_model(monkeypatch)
++    head = model.lm_head
++    old = [block.mlp.gate_proj for block in model.layers]
++    m6_layout.select(model, True, draft=True)
++    assert model._m6_ordered and model.lm_head is head
++    for block, source in zip(model.layers, old):
++        current = block.mlp.gate_proj
++        assert isinstance(current, ProposalLinear)
++        for m in (8, 16, 3):
++            x = mx.random.normal((m, 1024)).astype(mx.bfloat16)
++            expected = (
++                source(x)
++                if m == 3
++                else qwen35_verify_qmm.vk_qmm_mma(
++                    x, source.weight, source.scales, source.biases, group_size=128
++                )
++            )
++            assert mx.array_equal(current(x[None])[0], expected).item()
++    m6_layout.select(model, False, draft=True)
++    assert not model._m6_ordered and model.lm_head is head
++    for block, source in zip(model.layers, old):
++        current = block.mlp.gate_proj
++        assert type(current) is nn.QuantizedLinear and current.group_size == 128
++        assert not current.training
++        assert all(mx.array_equal(source[k], current[k]).item() for k in source)
++
++
++def test_unexpected_group_disables_packing_before_any_change(monkeypatch):
++    model = proposal_model(monkeypatch)
++    old = [block.mlp.gate_proj for block in model.layers]
++    old[-1].group_size = 64
++    m6_layout.select(model, True, draft=True)
++    assert model._m6_excluded
++    assert all(b.mlp.gate_proj is source for b, source in zip(model.layers, old))
+diff --git a/tests/test_glimmer_projection_layout.py b/tests/test_glimmer_projection_layout.py
+new file mode 100644
+index 000000000..f534a780d
+--- /dev/null
++++ b/tests/test_glimmer_projection_layout.py
+@@ -0,0 +1,132 @@
++"""Exact Glimmer projection ordering and safe restoration on the virtual Mac."""
++
++from types import SimpleNamespace
++
++import mlx.core as mx
++import pytest
++from mlx import nn
++from omlx.patches import m6_layout, qwen35_verify_qmm
++
++
++def _linear(k, n):
++    layer = nn.QuantizedLinear(k, n, bias=False, group_size=64, bits=4)
++    layer.scales = layer.scales.astype(mx.bfloat16)
++    layer.biases = layer.biases.astype(mx.bfloat16)
++    layer.eval()
++    return layer
++
++
++def _model(monkeypatch):
++    monkeypatch.setattr(m6_layout, "_SHAPES", (("mlp", "projection", 64, 512),))
++    blocks = [
++        SimpleNamespace(mlp=SimpleNamespace(projection=_linear(512, 64)))
++        for _ in range(52)
++    ]
++    return SimpleNamespace(args=SimpleNamespace(hidden_size=6656), layers=blocks)
++
++
++def _projections(model):
++    return [layer.mlp.projection for layer in model.layers]
++
++
++def test_unsupported_device_and_shape_do_not_convert(monkeypatch):
++    model = _model(monkeypatch)
++    layers = _projections(model)
++    monkeypatch.setattr(m6_layout, "_hardware", lambda: False)
++    m6_layout.select(model, True)
++    assert all(x is y for x, y in zip(layers, _projections(model)))
++    monkeypatch.setattr(m6_layout, "_hardware", lambda: True)
++    assert m6_layout._eligible(model)
++    model.layers[-1].mlp.projection = _linear(512, 128)
++    assert not m6_layout._eligible(model)
++    model.layers[-1].mlp.projection = _linear(512, 64)
++    model.layers[0].mlp.projection.bias = mx.zeros(64)
++    assert not m6_layout._eligible(model)
++
++
++@pytest.mark.parametrize("k", [512, 6656, 19968])
++def test_ordered_projection_is_reversible_and_equal_at_both_widths(k):
++    if not m6_layout._hardware():
++        pytest.skip("requires the virtual M6 simdgroup path")
++    n = 64
++    layer = _linear(k, n)
++    reordered = m6_layout.OrderedLinear(layer)
++    restored = reordered.normal()
++    assert not restored.training
++    for before, after in zip(
++        (layer.weight, layer.scales, layer.biases), reordered.words
++    ):
++        assert before.shape == after.shape and before.nbytes == after.nbytes
++    for key in ("weight", "scales", "biases"):
++        assert mx.array_equal(restored[key], layer[key]).item()
++    args = [layer.weight, layer.scales, layer.biases, n]
++    for m in (8, 16):
++        x = mx.random.normal((1, m, k + 16)).astype(mx.bfloat16)[:, :, :k]
++        reference = qwen35_verify_qmm._build_mma_kernel(
++            m // 8, k, 64, x.dtype, 4, registers=True
++        )
++        expected = reference(
++            inputs=[x[0], *args],
++            template=[("T", x.dtype)],
++            grid=(256, n // 16, 1),
++            threadgroup=(256, 1, 1),
++            output_shapes=[(m, n)],
++            output_dtypes=[x.dtype],
++        )[0]
++        assert mx.array_equal(reordered(x)[0], expected).item()
++
++
++def test_partial_switch_rolls_back(monkeypatch):
++    if not m6_layout._hardware():
++        pytest.skip("requires the virtual M6 simdgroup path")
++    model = _model(monkeypatch)
++    originals = _projections(model)
++    pack = m6_layout.m6_tiles.pack
++    calls = 0
++
++    def interrupted(*args):
++        nonlocal calls
++        calls += 1
++        if calls == 3:
++            raise RuntimeError("test interruption")
++        return pack(*args)
++
++    monkeypatch.setattr(m6_layout.m6_tiles, "pack", interrupted)
++    m6_layout.select(model, True)
++    assert calls == 3 and not model._m6_ordered and model._m6_excluded
++    for old, current in zip(originals, _projections(model)):
++        assert type(current) is nn.QuantizedLinear
++        for key in ("weight", "scales", "biases"):
++            assert mx.array_equal(old[key], current[key]).item()
++    m6_layout.select(model, True)
++    assert calls == 3
++
++
++def test_one_switch_per_phase_and_recovery_after_failed_restore(monkeypatch):
++    if not m6_layout._hardware():
++        pytest.skip("requires the virtual M6 simdgroup path")
++    model = _model(monkeypatch)
++    originals = _projections(model)
++    m6_layout.select(model, True)
++    converted = _projections(model)
++    assert all(isinstance(layer, m6_layout.OrderedLinear) for layer in converted)
++    m6_layout.select(model, True)
++    assert all(a is b for a, b in zip(converted, _projections(model)))
++    unpack = m6_layout.m6_tiles.unpack
++
++    def interrupted(words):
++        if words is converted[1].words:
++            raise RuntimeError("test restore")
++        return unpack(words)
++
++    with monkeypatch.context() as scope:
++        scope.setattr(m6_layout.m6_tiles, "unpack", interrupted)
++        with pytest.raises(RuntimeError, match="test restore"):
++            m6_layout.select(model, False)
++        assert model._m6_ordered is None
++    m6_layout.select(model, False)
++    assert model._m6_ordered is False
++    for old, current in zip(originals, _projections(model)):
++        assert type(current) is nn.QuantizedLinear
++        for key in ("weight", "scales", "biases"):
++            assert mx.array_equal(old[key], current[key]).item()
+diff --git a/tests/test_glimmer_tree_costs.py b/tests/test_glimmer_tree_costs.py
+new file mode 100644
+index 000000000..1dad76f68
+--- /dev/null
++++ b/tests/test_glimmer_tree_costs.py
+@@ -0,0 +1,99 @@
++"""Test the deployed Glimmer cost rule and its boundaries."""
++
++from types import SimpleNamespace
++
++from omlx.patches import m6_layout
++from omlx.speculative.dflash import drafter
++from omlx.speculative.dflash.depth import M6TreeBudget, TreeBudget
++
++
++def _setup(monkeypatch):
++    reader = SimpleNamespace(
++        block_size=16,
++        fixed_block=8,
++        sizes_verify=True,
++        reads_block=True,
++        adaptive=True,
++        kind="dflash2",
++        _sizer_stats={},
++    )
++    host = SimpleNamespace(
++        ordered_verify=lambda cache: True,
++        uses_m6_tree_costs=lambda cache: True,
++    )
++    batch = SimpleNamespace(
++        model=host,
++        prompt_cache=[SimpleNamespace(takes_simd_path=lambda: True)],
++    )
++    offsets = [33081]
++    monkeypatch.setattr(drafter.bg._prompt_priming, "_row_offsets", lambda *_: offsets)
++    monkeypatch.setattr(drafter.bg, "_is_greedy", lambda _: True)
++    monkeypatch.setattr(drafter, "is_nax_available", lambda: False)
++    return reader, batch, offsets
++
++
++def test_alternative_hosts_keep_the_existing_budget(monkeypatch):
++    reader, batch, offsets = _setup(monkeypatch)
++
++    def budget():
++        return drafter.DFlashDrafter.depth_sizer(reader, batch, 7).tree_budget
++
++    assert type(budget()) is M6TreeBudget
++    batch.model.uses_m6_tree_costs = lambda cache: False
++    assert budget() is None
++    offsets[0] = 243144
++    assert type(budget()) is TreeBudget
++    batch.model.uses_m6_tree_costs = lambda cache: True
++    assert type(budget()) is M6TreeBudget
++    monkeypatch.setattr(drafter, "is_nax_available", lambda: True)
++    assert budget() is None
++    monkeypatch.setattr(drafter, "is_nax_available", lambda: False)
++    reader.adaptive = False
++    assert budget() is None
++    reader.adaptive = True
++    monkeypatch.setattr(drafter.bg, "_is_greedy", lambda _: False)
++    assert budget() is None
++
++
++def test_draft_width_can_recover_without_charging_the_second_tile(monkeypatch):
++    reader, batch, _ = _setup(monkeypatch)
++    sizer = drafter.DFlashDrafter.depth_sizer(reader, batch, 7)
++
++    def size():
++        return drafter.DFlashDrafter._next_block(
++            reader, [SimpleNamespace(depth_sizer=sizer)], tree=True
++        )
++
++    assert size() == 8
++    for _ in range(8):
++        sizer.note(7, 7)
++    assert size() == 16
++    for _ in range(28):
++        sizer.note(7, 0)
++    assert size() == 8 and sizer.trusts_drafts
++    assert sizer.tree_budget.choose([1.0] * 8 + [0.98] + [0.001] * 7, 33081)[0] == 8
++    assert sizer.tree_budget.choose([1.0] * 16, 33081)[0] == 16
++
++
++def test_only_previous_observations_change_ranked_tree_costs():
++    first = M6TreeBudget()
++    another = M6TreeBudget()
++    reach = [1.0, 0.85, 0.2, 0.01]
++    before = first.power
++    small = first.choose(reach, 200)[0]
++    long, expected = first.choose(reach, 260353)
++    assert 2 <= long < small and first.power == before
++    first.note(expected, 0)
++    assert first.power > before == another.power
++
++
++def test_rejected_and_incomplete_layouts_keep_regular_costs(monkeypatch):
++    monkeypatch.setattr(m6_layout, "_eligible", lambda model: True)
++    model = SimpleNamespace()
++    assert m6_layout.costed(model)
++    model._m6_ordered = None
++    assert not m6_layout.costed(model)
++    model._m6_ordered = True
++    assert m6_layout.costed(model)
++    model._m6_excluded = True
++    assert not m6_layout.costed(model)
+diff --git a/tests/test_memory_monitor.py b/tests/test_memory_monitor.py
+index a95b08bb7..7cca89608 100644
+--- a/tests/test_memory_monitor.py
++++ b/tests/test_memory_monitor.py
+@@ -392,7 +392,14 @@ class TestEstimatePrefillPeakBytes:
+         # Total ≈ 4 GB
+         assert 3 * 1024**3 < peak < 5 * 1024**3
+
+-    def test_prefill_head_dim_256_uses_full_score_fallback(self):
++    @pytest.fixture
++    def unfused_sdpa256(self, monkeypatch):
++        # Engine startup can register tiled prefill for the rest of the process.
++        monkeypatch.delitem(
++            memory_monitor._SDPA_TILED_PREFILL_HEAD_DIMS, 256, raising=False
++        )
++
++    def test_prefill_head_dim_256_uses_full_score_fallback(self, unfused_sdpa256):
+         # head_dim=256 is vector-kernel-supported, but not full-prefill-supported.
+         m = self._make_monitor(head_dim=256, n_attn=8, n_kv=4, n_layers=48)
+         peak = m.estimate_prefill_peak_bytes(32768, 2048)
+@@ -401,7 +408,7 @@ class TestEstimatePrefillPeakBytes:
+         assert peak == expected_sdpa + expected_kv
+         assert expected_sdpa > 8 * 2048 * 256 * 2
+
+-    def test_sdpa_fallback_scores_track_compute_dtype(self):
++    def test_sdpa_fallback_scores_track_compute_dtype(self, unfused_sdpa256):
+         # The unfused score matrix is materialized at the model's compute
+         # dtype, not fp32 and not the (possibly fractional TurboQuant) KV width.
+         # fp32 model -> 4 bytes/elem; bf16/fp16 -> 2.
+@@ -423,7 +430,7 @@ class TestEstimatePrefillPeakBytes:
+         assert _scores(m_bf16, n_q, chunk, kv, hd) == n_q * chunk * kv * 2
+         assert _scores(m_fp32, n_q, chunk, kv, hd) == n_q * chunk * kv * 4
+
+-    def test_sdpa_score_dtype_ignores_fractional_kv_width(self):
++    def test_sdpa_score_dtype_ignores_fractional_kv_width(self, unfused_sdpa256):
+         # TurboQuant sets a fractional KV dtype_size; the score matrix must
+         # still be charged at the compute dtype, not ~0.5 bytes/elem.
+         n_q, chunk, kv, hd = 8, 2048, 32768, 256
+@@ -436,7 +443,47 @@ class TestEstimatePrefillPeakBytes:
+         scores = m._estimate_sdpa_activation_bytes(chunk, kv) - out
+         assert scores == n_q * chunk * kv * 2
+
+-    def test_sdpa_fallback_accounts_for_cached_kv_span(self):
++    def test_short_affine_tail_prices_one_live_head_at_long_context(self, monkeypatch):
++        monkeypatch.delenv("MLX_SDPA_BLOCKS", raising=False)
++        monitor = MemoryMonitor(None, eviction_enabled=False)
++        monitor.set_model_info(
++            num_layers=52,
++            num_kv_heads=2,
++            head_dim=128,
++            num_attention_heads=32,
++            affine_prefill=True,
++        )
++        tokens = 260736
++        unpacked = 2 * tokens * 128 * 4
++        scores = 32 * 2 * tokens * 4
++        io = 2 * 32 * 2 * 128 * 4
++        assert (
++            monitor.estimate_chunk_transient_bytes(2, tokens) == unpacked + scores + io
++        )
++        assert monitor.estimate_chunk_transient_bytes(5, tokens) >= 2 * unpacked
++
++    @pytest.mark.parametrize("override,blocks", [(None, 128), ("129", 160)])
++    def test_short_affine_tail_prices_vector_reduction(
++        self, monkeypatch, override, blocks
++    ):
++        if override is None:
++            monkeypatch.delenv("MLX_SDPA_BLOCKS", raising=False)
++        else:
++            monkeypatch.setenv("MLX_SDPA_BLOCKS", override)
++        monitor = MemoryMonitor(None, eviction_enabled=False)
++        monitor.set_model_info(
++            num_layers=52,
++            num_kv_heads=2,
++            head_dim=128,
++            num_attention_heads=32,
++            affine_prefill=True,
++        )
++        kv = 2 * 2 * 2048 * 128 * 4
++        partials = 32 * 2 * blocks * (128 + 2) * 4
++        io = 2 * 32 * 2 * 128 * 4
++        assert monitor.estimate_chunk_transient_bytes(2, 2048) == kv + partials + io
++
++    def test_sdpa_fallback_accounts_for_cached_kv_span(self, unfused_sdpa256):
+         """Regression for M3: SDPA fallback spans the FULL prompt (cached + new),
+         not just new_tokens. A heavily-cached long-context request previously
+         slipped through with under-counted peak.
+@@ -504,7 +551,7 @@ class TestEstimatePrefillPeakBytes:
+         # KV: 8*2*128*2*2*512 ≈ 4 MB. SDPA fused: 8*512*128*4 ≈ 2 MB. Total ≈ 6 MB.
+         assert peak < 100 * 1024**2, f"unexpected large peak: {peak / 1024**2:.1f} MB"
+
+-    def test_cached_tokens_extends_sdpa_span(self):
++    def test_cached_tokens_extends_sdpa_span(self, unfused_sdpa256):
+         # Unsupported full-prefill head dims span cached+new tokens.
+         # A request with a big prefix-cache hit (small new suffix) must still
+         # estimate the SDPA transient over the full span, not just new_tokens.
+@@ -528,7 +575,7 @@ class TestEstimatePrefillPeakBytes:
+             32768, 2048
+         ) == m.estimate_prefill_peak_bytes(32768, 2048, cached_tokens=0)
+
+-    def test_query_len_capped_at_new_tokens(self):
++    def test_query_len_capped_at_new_tokens(self, unfused_sdpa256):
+         # When new_tokens < chunk_size the last (only) chunk's query length is
+         # new_tokens, not the full step size.
+         m = self._make_monitor(head_dim=256, n_attn=8, n_kv=4, n_layers=48)
+diff --git a/tests/test_mlx_vlm_muse_glimmer_compat.py b/tests/test_mlx_vlm_muse_glimmer_compat.py
+index dfdf87c1f..729a8fb1f 100644
+--- a/tests/test_mlx_vlm_muse_glimmer_compat.py
++++ b/tests/test_mlx_vlm_muse_glimmer_compat.py
+@@ -139,6 +139,109 @@ def test_glimmer_text_only_load_preserves_logits(
+     assert mx.array_equal(full(ids).logits, text(ids).logits).item()
+
+
++@pytest.mark.parametrize("quantized", [False, True])
++def test_glimmer_vision_on_demand(applied, tmp_path, monkeypatch, quantized):
++    import json
++    from dataclasses import asdict
++
++    import mlx.nn as nn
++    from mlx.utils import tree_flatten
++    from mlx_vlm.models.muse_glimmer import Model
++
++    from omlx.cache.paged_ssd_cache import numerics_revision_for_model
++    from omlx.patches import muse_glimmer_loading as loading
++
++    config = _tiny_config()
++    metadata = asdict(config)
++    full = Model(config)
++    if quantized:
++        metadata["quantization"] = {"group_size": 32, "bits": 4}
++        full.vision_adapter.fc1 = nn.QuantizedLinear.from_linear(
++            full.vision_adapter.fc1, group_size=32, bits=4
++        )
++    full.eval()
++    (tmp_path / "config.json").write_text(json.dumps(metadata))
++    text = {}
++    vision = {}
++    for key, value in tree_flatten(full.parameters()):
++        if key.startswith("language_model."):
++            text[key] = value
++        else:
++            vision[("model." if quantized else "") + key] = value
++    tower = tmp_path / "vision.safetensors"
++    mx.save_safetensors(str(tmp_path / "text.safetensors"), text)
++    mx.save_safetensors(str(tower), vision)
++    monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
++    model, _ = loading.load_on_demand(str(tmp_path), lazy=quantized)
++    revision = numerics_revision_for_model(full)
++    assert revision and numerics_revision_for_model(model) == revision
++    assert set(dict(tree_flatten(model.parameters()))) == set(text)
++    ids = mx.array([[1, 7, 2]])
++    pixels = mx.random.normal((4, 2 * 3 * 2 * 2))
++    grid = mx.array([[1, 2, 2]])
++    expected = full.get_input_embeddings(ids, pixels, image_grid_thw=grid)
++    actual = model.get_input_embeddings(ids, pixels, image_grid_thw=grid)
++    assert mx.array_equal(expected.inputs_embeds, actual.inputs_embeds).item()
++    assert set(dict(tree_flatten(model.parameters()))) == set(text)
++
++    features = model.encode_image(pixels, image_grid_thw=grid)
++    # The shard can go away after encoding. A text request or a hit in the
++    # image feature cache must not try to open it again.
++    saved = tower.rename(tmp_path / "saved")
++    with pytest.raises(ValueError, match="No Muse Glimmer vision weights"):
++        loading.load_on_demand(str(tmp_path))
++    cached = model.get_input_embeddings(
++        ids, pixels, image_grid_thw=grid, cached_image_features=features
++    )
++    assert mx.array_equal(expected.inputs_embeds, cached.inputs_embeds).item()
++    assert mx.array_equal(full(ids).logits, model(ids).logits).item()
++    partial = {key: v for key, v in vision.items() if "vision_projection" not in key}
++    mx.save_safetensors(str(tower), partial)
++    with pytest.raises(ValueError, match="vision_projection"):
++        model.encode_image(pixels, image_grid_thw=grid)
++    saved.replace(tower)
++    retry = model.encode_image(pixels, image_grid_thw=grid)
++    assert mx.array_equal(features, retry).item()
++    assert set(dict(tree_flatten(model.parameters()))) == set(text)
++    assert numerics_revision_for_model(model) == revision
++
++
++@pytest.mark.parametrize("config_kind", ["absent", "empty", "null"])
++def test_glimmer_text_only_export_stays_text_only_with_vision_on_demand(
++    applied, tmp_path, monkeypatch, config_kind
++):
++    import json
++    from dataclasses import asdict
++
++    from mlx.utils import tree_flatten
++    from mlx_vlm.models.muse_glimmer import Model
++
++    from omlx.patches import muse_glimmer_loading as loading
++
++    config = _tiny_config()
++    full = Model(config)
++    full.eval()
++    raw = asdict(config)
++    if config_kind == "absent":
++        del raw["vision_config"]
++    else:
++        raw["vision_config"] = {} if config_kind == "empty" else None
++    (tmp_path / "config.json").write_text(json.dumps(raw))
++    weights = {
++        name: value
++        for name, value in tree_flatten(full.parameters())
++        if name.startswith("language_model.")
++    }
++    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
++    monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
++
++    text, _ = loading.load_on_demand(str(tmp_path))
++    assert not hasattr(text, "_omlx_deferred_vision_module")
++    assert "vision_tower" not in text
++    ids = mx.array([[1, 2, 3]])
++    assert mx.array_equal(full(ids).logits, text(ids).logits).item()
++
++
+ def test_vendor_module_resolves(applied):
+     import importlib
+
+@@ -1504,3 +1607,56 @@ def test_image_prompt_keeps_the_text_prompt_tokens(
+
+     assert text["input_ids"].tolist() == [[0, 4]]
+     assert image["input_ids"].tolist() == [[0, 4, 1, 2, 3]]
++
++
++@pytest.mark.parametrize("end", [31, 508, 530])
++def test_greedy_window_matches_contiguous_path(applied, end):
++    if not span_attention.available():
++        pytest.skip("requires NAX")
++    tree = draft_tree.TreeLayout(
++        mx.array([0, 1, 1, 2]), mx.array([1, 3, 5, 13], mx.uint32)
++    )
++    mx.random.seed(17)
++    q = mx.random.normal((1, 32, 16, 128)).astype(mx.bfloat16)
++    k, v = (
++        mx.random.normal((1, 2, end + 16, 128)).astype(mx.bfloat16) for _ in range(2)
++    )
++
++    def last(branch):
++        layout = packed_rows.PathRows(16, tree if branch else None)
++        ids = mx.arange(16) if branch else mx.array([0, 2, 3] + [0] * 13)
++        cols, spans, ordered = layout.view(end, 512)
++        indices = mx.concatenate([mx.arange(end), end + ids])
++        banks = [mx.take(x, indices, axis=2) for x in (k, v)]
++        out = span_attention.span_attention(
++            mx.take(q, ids, axis=2),
++            *banks,
++            128**-0.5,
++            spans,
++            ordered=ordered,
++            columns=cols,
++        )
++        return out[:, :, 3 if branch else 2]
++
++    assert mx.array_equal(last(True), last(False))
++
++
++def test_single_token_affine_greedy_ignores_kernel_timing(applied, monkeypatch):
++    if not span_attention.available():
++        pytest.skip("requires NAX")
++    from mlx_vlm.models.muse_glimmer.language import _attention_sdpa
++
++    mx.random.seed(42)
++    q = mx.random.normal((1, 32, 1, 128)).astype(mx.bfloat16)
++    cache = affine4.Affine8KVCache()
++    k, v = cache.update_and_fetch(
++        *(mx.random.normal((1, 2, 1024, 128)).astype(mx.bfloat16) for _ in range(2))
++    )
++
++    def attend(faster):
++        monkeypatch.setattr(affine4, "faster_on_this_gpu", lambda *args: faster)
++        return _attention_sdpa(
++            q, k, v, cache=cache, scale=128**-0.5, mask=None, sliding_window=None
++        )
++
++    assert mx.array_equal(attend(True), attend(False))
+diff --git a/tests/test_mtp_depth_controller.py b/tests/test_mtp_depth_controller.py
+index c5a748a04..a6b7880a3 100644
+--- a/tests/test_mtp_depth_controller.py
++++ b/tests/test_mtp_depth_controller.py
+@@ -984,3 +984,80 @@ def test_a_draft_tree_is_grown_and_widened_where_it_pays(cheap):
+     assert after(1, 1, 1, 0) == (cheap, cheap)
+     assert after(3) == (True, cheap)
+     assert after(7) == (True, True)
++
++
++@pytest.mark.parametrize(
++    "initial",
++    [
++        [1793, 829, 193, 193, 193],
++        [1940, 1673, 1664, 1186, 193],
++        [1800, 1000, 1000, 1000, 1000],
++    ],
++)
++def test_greedy_reads_recover_after_slow_start(monkeypatch, initial):
++    elapsed = 0.0
++    clock = SimpleNamespace(monotonic=lambda: elapsed)
++    monkeypatch.setattr(draft_depth, "time", clock)
++    stats = SizerStats()
++    sizer = ConfidenceSizer(stats, 15, 7, greedy=True, reads=True, context=260354)
++    conf = [1.0, 1.0] + [0.0] * 5
++    prior = None
++    costs = iter(initial)
++    for _ in range(16):
++        sizer.begin(prior, len(conf))
++        depth = sizer.choose(conf)
++        assert depth in (1, 2)
++        elapsed += (next(costs, 193) if depth == 2 else 158) / 1000
++        sizer.note(depth, depth)
++        prior = conf
++
++    follow = ConfidenceSizer(stats, 15, 7, greedy=True, reads=True, context=260572)
++    follow.begin(None, len(conf))
++    assert follow.choose(conf) == 2
++    narrow, _ = stats.table(follow.context)
++    assert narrow[2][0] == pytest.approx(193.0)
++    assert narrow[2][1] >= follow.READ_ROOM_SAMPLES
++
++
++def test_greedy_reads_retry_at_most_once_without_forcing_a_second_token():
++    stats = SizerStats()
++    sizer = ConfidenceSizer(stats, 15, 7, greedy=True, reads=True)
++    cycles, wide = stats.table(0)
++    cycles[2] = [150.0, sizer.READ_ROOM_SAMPLES]
++    wide[2] = [190.0, sizer.READ_ROOM_SAMPLES]
++    sizer._seen.add((False, 1))
++    for _ in range(sizer.READ_ROOM_SAMPLES):
++        sizer._timed(False, 1, 100.0)
++    assert 2 not in cycles
++    assert wide[2] == [190.0, sizer.READ_ROOM_SAMPLES]
++    assert sizer.choose([1.0] + [0.0] * 6) == 1
++
++    # A real cost difference survives the second window and future requests.
++    cycles[2] = [160.0, sizer.READ_ROOM_SAMPLES]
++    for _ in range(12):
++        sizer._timed(False, 1, 100.0)
++    assert cycles[2] == [160.0, sizer.READ_ROOM_SAMPLES]
++    follow = ConfidenceSizer(stats, 15, 7, greedy=True, reads=True)
++    follow.begin(None, 7)
++    assert follow.choose([1.0, 1.0] + [0.0] * 5) == 1
++
++
++@pytest.mark.parametrize(
++    "greedy,reads,wide,ms,count",
++    [
++        (False, True, False, 200.0, 4),
++        (True, False, False, 200.0, 4),
++        (True, True, True, 200.0, 4),
++        (True, True, False, 149.0, 4),
++        (True, True, False, 200.0, 5),
++        (True, True, False, 200.0, 3),
++    ],
++)
++def test_costs_outside_the_initial_greedy_probe_stay(greedy, reads, wide, ms, count):
++    stats = SizerStats()
++    sizer = ConfidenceSizer(stats, 15, 7, greedy=greedy, reads=reads)
++    cycles = stats.table(0)[int(wide)]
++    cycles[2] = [ms, count]
++    for _ in range(1 + sizer.READ_ROOM_SAMPLES):
++        sizer._timed(wide, 1, 100.0)
++    assert cycles[2] == [ms, count]
+diff --git a/tests/test_paged_ssd_cache.py b/tests/test_paged_ssd_cache.py
+index 0d7a02971..26f4f9039 100644
+--- a/tests/test_paged_ssd_cache.py
++++ b/tests/test_paged_ssd_cache.py
+@@ -2885,6 +2885,39 @@ class TestEffectiveMaxSize:
+         expected = int(100 * 1024**3 * 0.99)
+         assert effective == expected
+
++    @pytest.mark.parametrize("auto_size", [False, True])
++    def test_disk_limit_is_measured_again_before_it_evicts(self, tmp_path, auto_size):
++        """Space freed since the last disk sample is not evicted for."""
++        free = [50]
++
++        def disk_usage(_path):
++            return self._make_disk_usage(total=10_000, used=0, free=free[0])
++
++        with patch("shutil.disk_usage", side_effect=disk_usage):
++            manager = PagedSSDCacheManager(
++                cache_dir=tmp_path / "cache", max_size_bytes=1000, auto_size=auto_size
++            )
++            try:
++                manager._index.add(
++                    PagedSSDBlockMetadata(
++                        block_hash=b"kept",
++                        file_path=tmp_path / "kept.safetensors",
++                        file_size=100,
++                        token_count=256,
++                        created_at=0,
++                        last_access=0,
++                        num_layers=1,
++                    )
++                )
++                # The sample in hand has no room for a second block.
++                assert manager._get_effective_max_size() == (25 if auto_size else 148)
++                free[0] = 950
++                manager._enforce_size_limit_for_new_block(100)
++
++                assert manager._index.contains(b"kept")
++            finally:
++                manager.close()
++
+     def test_auto_budget_does_not_count_unwritten_reservations(self, tmp_path):
+         manager = PagedSSDCacheManager(
+             cache_dir=tmp_path / "cache", max_size_bytes=1000, auto_size=True
+diff --git a/tests/test_prefix_cache.py b/tests/test_prefix_cache.py
+index 3ff6b3415..480534642 100644
+--- a/tests/test_prefix_cache.py
++++ b/tests/test_prefix_cache.py
+@@ -5306,6 +5306,76 @@ def _restore(cache, total, request_id):
+     return restored, table.num_tokens
+
+
++@pytest.mark.parametrize("busy_request", [None, "released", "repeated"])
++def test_store_deletes_each_staged_snapshot_once_its_block_is_saved(
++    tmp_path, monkeypatch, busy_request
++):
++    """Staged boundary snapshots do not hold their disk space until the store ends."""
++    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
++    from omlx.scheduler import _BoundarySnapshotProvider
++
++    cache, ssd = _make_cache(tmp_path / "ssd", ssd_only=True)
++    staged = BoundarySnapshotSSDStore(tmp_path / "ssd")
++    total = NUM_BLOCKS * BLOCK_SIZE
++    boundaries = [BLOCK_SIZE * i for i in range(1, NUM_BLOCKS + 1)]
++    if busy_request:
++        import errno
++
++        busy_file = staged._file_path(busy_request, boundaries[0])
++        unlink = Path.unlink
++
++        def unlink_except_busy(path, *args, **kwargs):
++            if path == busy_file:
++                raise OSError(errno.EBUSY, "staged file busy")
++            return unlink(path, *args, **kwargs)
++
++        monkeypatch.setattr(Path, "unlink", unlink_except_busy)
++
++    def staged_after_store(request_id, first_token, keep):
++        for boundary in boundaries:
++            assert staged.save(
++                request_id, boundary, _cache_data(boundary), lambda c: (c, None)
++            )
++        with staged._pending_cond:
++            assert staged._pending_cond.wait_for(
++                lambda: not staged._pending_writes, timeout=5
++            )
++        files = [staged._file_path(request_id, boundary) for boundary in boundaries]
++        assert all(path.is_file() for path in files)
++        provider = _BoundarySnapshotProvider(staged, request_id, boundaries, {})
++        provider.keep_staged_files = keep
++        table = cache.store_cache(
++            request_id,
++            list(range(first_token, first_token + total + 2)),
++            _cache_data(total + 2),
++            model_cache_config=ModelCacheConfig.from_type_list(
++                TYPES, model_name="test-model"
++            ),
++            boundary_snapshots=provider,
++        )
++        assert len(table.block_ids) == NUM_BLOCKS
++        if request_id == busy_request:
++            # The first block is committed. Only its scratch file should remain.
++            assert [path.exists() for path in files] == [True] + [False] * (
++                NUM_BLOCKS - 1
++            )
++            assert staged.has(request_id, boundaries[0])
++            staged.cleanup_request(request_id)
++            assert not staged.has(request_id, boundaries[0])
++        return [path.exists() for path in files]
++
++    try:
++        assert staged_after_store("released", 0, keep=False) == [False] * NUM_BLOCKS
++        assert staged_after_store("kept", 100, keep=True) == [True] * NUM_BLOCKS
++        # The same prompt again: every block is already stored.
++        assert staged_after_store("repeated", 0, keep=False) == [False] * NUM_BLOCKS
++        _, restored_tokens = _restore(cache, total, "after")
++        assert restored_tokens == total
++    finally:
++        staged.shutdown()
++        ssd.close()
++
++
+ def _set_flush(monkeypatch, flush_bytes, min_tokens=1):
+     monkeypatch.setattr(
+         prefix_cache_module, "_RESTORE_POOL_FLUSH_BYTES", flush_bytes, raising=False
+diff --git a/tests/test_prefix_divergence_probe.py b/tests/test_prefix_divergence_probe.py
+index c0e882ac8..53b9dde60 100644
+--- a/tests/test_prefix_divergence_probe.py
++++ b/tests/test_prefix_divergence_probe.py
+@@ -307,3 +307,56 @@ class TestJunctionEnd:
+             self._plan(stored, prompt, cached, gen_start=gen_start, stateful=stateful)
+             == 0
+         ), name
++
++
++@pytest.mark.parametrize(
++    "end,question,cached,stateful,junction,system,skip,expected",
++    [
++        (9001, 30, 8489, True, 0, 0, False, 9001),
++        (9001, 30, 8490, True, 0, 0, False, 0),
++        (9001, 4096, 0, True, 0, 0, False, 0),
++        (8192, 30, 0, True, 0, 0, False, 0),
++        (9001, 30, 0, False, 0, 0, False, 0),
++        (9001, 30, 0, True, 4321, 0, False, 4321),
++        (9001, 30, 0, True, 0, 1234, False, 0),
++        (9001, 30, 0, True, 0, 0, True, 0),
++    ],
++)
++def test_paragraph_tail(
++    end, question, cached, stateful, junction, system, skip, expected
++):
++    sched = _make_scheduler()
++    sched._boundary_snapshot_required = stateful
++    sched.tokenizer = MagicMock()
++    sched.tokenizer.encode.side_effect = lambda text, add_special_tokens: (
++        [271] if text == "\n\n" else [4969, 198]
++    )
++    sched.tokenizer.decode.side_effect = lambda ids: "\n\n" if ids == [271] else "\n"
++    prompt = [7] * (end - 1) + [271] + [198] * question + [8, 271, 9]
++    request = _request(prompt, cached_tokens=cached)
++    request.generation_prompt_start = end + question
++    request.junction_end = junction
++    request.system_prefix_end = system
++    request.skip_cache_store = skip
++    sched._resolve_paragraph_end(request)
++    assert request.junction_end == expected
++
++
++@pytest.mark.parametrize(
++    "end,cached,recurrent,expected",
++    [(68, 0, False, 68), (67, 0, False, 0), (149, 1, False, 0), (149, 0, True, 0)],
++)
++def test_paragraph_tail_uses_the_measured_prefill_cost(end, cached, recurrent, expected):
++    sched = _make_scheduler()
++    sched._boundary_snapshot_required = True
++    layers = [KVCache(), ArraysCache(2) if recurrent else RotatingKVCache(8)]
++    sched.model = SimpleNamespace(make_cache=lambda: layers)
++    sched._note_prefill_speed(320, 700.0)
++    sched._paragraph_break_token_ids = frozenset({271})
++    prompt = [7] * (end - 1) + [271] + [8] * 30
++    request = _request(prompt, cached_tokens=cached)
++    request.generation_prompt_start = len(prompt) - 1
++    request.junction_end = request.system_prefix_end = 0
++    request.skip_cache_store = False
++    sched._resolve_paragraph_end(request)
++    assert request.junction_end == expected
+diff --git a/tests/test_scheduler.py b/tests/test_scheduler.py
+index e3376b162..47b170cd4 100644
+--- a/tests/test_scheduler.py
++++ b/tests/test_scheduler.py
+@@ -1226,6 +1226,38 @@ class TestSchedulerAddRequest:
+         assert scheduler._should_defer_for_cache_freshness(request) is True
+         future.result.assert_not_called()
+
++    def test_admission_freshness_gate_waits_for_extra_tail_of_longer_store(
++        self, mock_model, mock_tokenizer
++    ):
++        """A store that also writes the generation-prompt tail serves a next
++        turn that drops the reply's reasoning; the wait must cover that tail."""
++        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
++        scheduler.block_aware_cache = MagicMock()
++        scheduler.config.paged_cache_block_size = 2048
++        scheduler._boundary_snapshot_required = True
++        prompt = list(range(334)) + list(range(10**6, 10**6 + 72))
++
++        future = MagicMock()
++        future.done.return_value = False
++        scheduler._inflight_store_futures["req-prev"] = future
++        scheduler._inflight_store_info["req-prev"] = (
++            scheduler_module._InflightStoreInfo(
++                tokens=list(range(393)), extra_tail_len=332
++            )
++        )
++
++        request = Request(
++            request_id="req-next",
++            prompt=prompt,
++            sampling_params=SamplingParams(max_tokens=16),
++        )
++
++        scheduler.add_request(request)
++
++        assert scheduler._should_defer_for_cache_freshness(request) is True
++        assert request.request_id in scheduler._cache_freshness_waits
++        future.result.assert_not_called()
++
+     @pytest.mark.parametrize(
+         ("prompt_len", "overlap", "store_len", "expected"),
+         [
+diff --git a/tests/test_scheduler_boundary_completion.py b/tests/test_scheduler_boundary_completion.py
+index 46850a7f3..9bce853b6 100644
+--- a/tests/test_scheduler_boundary_completion.py
++++ b/tests/test_scheduler_boundary_completion.py
+@@ -324,7 +324,9 @@ def _tiny_rotating_model():
+     )
+
+
+-def _run_through_scheduler(scheduler, tokens, marker, request_id, system_end=0):
++def _run_through_scheduler(
++    scheduler, tokens, marker, request_id, system_end=0, persists=False
++):
+     """Serve one request end to end: prefix lookup, prefill, decode, store."""
+     request = Request(
+         request_id=request_id,
+@@ -333,6 +335,7 @@ def _run_through_scheduler(scheduler, tokens, marker, request_id, system_end=0):
+     )
+     scheduler.add_request(request)
+     request.generation_prompt_start = marker
++    request.generation_prompt_persists = persists
+     request.system_prefix_end = system_end
+     for _ in range(50):
+         scheduler.step()
+@@ -1191,3 +1194,174 @@ def test_skip_cache_store_writes_no_boundary_snapshots(mock_tokenizer, tmp_path)
+         assert scheduler._boundary_snapshot_diagnostics.snapshot()["captures"] == 0
+     finally:
+         scheduler.shutdown()
++
++
++@pytest.mark.parametrize(
++    "persists,offset,expected",
++    [
++        (True, 6, True),
++        (True, 5, True),
++        (True, 7, False),
++        (True, 3, False),
++        (False, 6, False),
++    ],
++)
++def test_completion_tail_captures_off_grid_end_past_generation_prompt(
++    mock_model, mock_tokenizer, persists, offset, expected
++):
++    """A cacheable reply that outruns the generation prompt gets a tail snapshot.
++
++    The snapshot sits at the cache's own offset: the emitted end when the cache
++    kept up, one token behind when speculative decode did not, and nothing when
++    the cache is ahead of the emitted sequence or the template drops the prompt.
++    """
++    scheduler = Scheduler(
++        model=mock_model,
++        tokenizer=mock_tokenizer,
++        config=SchedulerConfig(paged_cache_block_size=4),
++    )
++    scheduler._boundary_snapshot_required = True
++    scheduler._on_prefill_boundary_snapshot = MagicMock()
++    request = Request(
++        request_id="finished-tail",
++        prompt=[3, 4, 5, 6],
++        sampling_params=SamplingParams(max_tokens=4),
++    )
++    request.prompt_token_ids = [3, 4, 5, 6]
++    request.num_prompt_tokens = 4
++    request.output_token_ids = [7, 8]
++    request.generation_prompt_start = 3
++    request.generation_prompt_persists = persists
++    cache = [
++        SimpleNamespace(caches=[SimpleNamespace(offset=offset), SimpleNamespace()])
++    ]
++
++    scheduler._capture_finished_boundary_snapshot(request, cache)
++
++    assert scheduler._on_prefill_boundary_snapshot.called is expected
++    if expected:
++        args = scheduler._on_prefill_boundary_snapshot.call_args.args
++        kwargs = scheduler._on_prefill_boundary_snapshot.call_args.kwargs
++        assert args[2] == offset
++        assert kwargs["source"] == "completion_tail"
++    scheduler.shutdown()
++
++
++def test_completion_tail_reuses_reply_and_keeps_generation_prompt_tail(
++    mock_tokenizer, tmp_path
++):
++    """A persisted generation prompt stores the reply tail and the prompt tail.
++
++    The next turn resumes at the whole prompt plus the reply; a turn that drops
++    the reply's reasoning still resumes at the generation-prompt tail instead of
++    the block grid.
++    """
++    model, scheduler, prefix = _chunked_scheduler_rig(
++        mock_tokenizer, tmp_path, "deepseek_v41"
++    )
++    try:
++        prompt = list(range(3, 13))
++        request = _run_through_scheduler(scheduler, prompt, 7, "turn-1", persists=True)
++        stored = prompt + request.output_token_ids
++        assert len(stored) == 11
++        _assert_restored_matches_cold(model, scheduler, prefix, stored + [1, 2, 5], 11)
++        _assert_restored_matches_cold(
++            model, scheduler, prefix, prompt[:7] + [9, 9, 9], 7
++        )
++    finally:
++        scheduler.shutdown()
++        scheduler.batch_generator = None
++
++
++def test_parser_stop_completion_tail_uses_live_decode_cache(mock_tokenizer, tmp_path):
++    """A parser stop has no terminal response cache; the live row supplies the tail."""
++    from omlx.request import RequestStatus
++
++    model, scheduler, prefix = _chunked_scheduler_rig(
++        mock_tokenizer, tmp_path, "deepseek_v41"
++    )
++    try:
++        prompt = list(range(3, 13))
++        request = Request(
++            request_id="parser-stop",
++            prompt=list(prompt),
++            sampling_params=SamplingParams(max_tokens=8, temperature=0),
++        )
++        request.generation_prompt_start = 7
++        request.generation_prompt_persists = True
++        scheduler.add_request(request)
++        for _ in range(50):
++            scheduler.step()
++            if request.num_output_tokens >= 3:
++                break
++        assert request.num_output_tokens == 3
++        request.set_finished(RequestStatus.FINISHED_STOPPED)
++        scheduler._cleanup_finished({request.request_id})
++        for future in list(scheduler._inflight_store_futures.values()):
++            future.result(timeout=30)
++        scheduler._drain_pending_async_removes()
++
++        stored = prompt + request.output_token_ids
++        assert len(stored) == 13
++        _assert_restored_matches_cold(model, scheduler, prefix, stored + [1, 2, 5], 13)
++        _assert_restored_matches_cold(
++            model, scheduler, prefix, prompt[:7] + [9, 9, 9], 7
++        )
++    finally:
++        scheduler.shutdown()
++        scheduler.batch_generator = None
++
++
++def test_parser_stop_keeps_late_terminal_response_cache(mock_model, mock_tokenizer):
++    """A generator stop behind a parser stop still hands over its terminal cache."""
++    scheduler = Scheduler(
++        model=mock_model,
++        tokenizer=mock_tokenizer,
++        config=SchedulerConfig(paged_cache_block_size=4),
++    )
++    request = Request(
++        request_id="late",
++        prompt=[3, 4, 5],
++        sampling_params=SamplingParams(max_tokens=8),
++    )
++    request.prompt_token_ids = [3, 4, 5]
++    request.num_prompt_tokens = 3
++    request.output_token_ids = [6]
++    request.num_computed_tokens = 4
++    scheduler.running["late"] = request
++    scheduler.uid_to_request_id = {7: "late"}
++    scheduler.request_id_to_uid = {"late": 7}
++    scheduler._get_stop_tokens = lambda: set()
++    late_cache = [SimpleNamespace()]
++    responses = [
++        SimpleNamespace(
++            uid=7, token=7, finish_reason="stop", logprobs=None, prompt_cache=None
++        ),
++        SimpleNamespace(
++            uid=7, token=1, finish_reason="stop", logprobs=None, prompt_cache=late_cache
++        ),
++    ]
++
++    _, finished = scheduler._process_batch_responses(responses)
++
++    assert finished == {"late"}
++    assert request._late_prompt_cache is late_cache
++    scheduler.shutdown()
++
++
++def test_first_new_question_restores_paragraph_tail(
++    mock_tokenizer, tmp_path, monkeypatch
++):
++    monkeypatch.setattr(Scheduler, "_JUNCTION_MIN_TOKENS", 2)
++    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
++    scheduler.tokenizer.encode = lambda text, add_special_tokens: [15, 16]
++    scheduler.tokenizer.decode = lambda ids: "\n\n" if ids == [16] else "x"
++    try:
++        document = [3, 4, 5, 16, 6, 7, 8, 9, 10, 16]
++        _run_through_scheduler(scheduler, document + [11, 12, 13, 29], 13, "first")
++        second = document + [17, 18, 19, 29]
++        _assert_restored_matches_cold(model, scheduler, prefix, second, 10)
++        request = _run_through_scheduler(scheduler, second, 13, "second")
++        assert request.cached_tokens == 10
++    finally:
++        scheduler.shutdown()
+diff --git a/tests/test_vlm_engine.py b/tests/test_vlm_engine.py
+index 19a154c9c..6c4ff87d7 100644
+--- a/tests/test_vlm_engine.py
++++ b/tests/test_vlm_engine.py
+@@ -3932,6 +3932,44 @@ def test_text_only_model_rejects_media_input(media, model_type):
+         )
+
+
++@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
++@pytest.mark.parametrize("video", [False, True])
++def test_glimmer_vision_on_demand_media_route(video):
++    from PIL import Image
++
++    engine = _make_loaded_engine(model_type="muse_glimmer")
++    engine._vlm_model._omlx_deferred_vision_module = "muse_glimmer.vision"
++    engine._vlm_model.config.image_token_id = 2
++    engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
++        inputs_embeds=mx.zeros((1, 2, 4))
++    )
++    engine._vision_cache_enabled = False
++    engine._render_vlm_prompt = MagicMock(return_value=("prompt", [], [], None))
++    engine._try_build_cached_vision_inputs = MagicMock(return_value=None)
++    engine._processor.video_processor = MagicMock()
++    engine._processor.video_processor.prepare.return_value = (
++        "video",
++        [[0.0]],
++        [[1, 2, 2]],
++    )
++    images = [] if video else [Image.new("RGB", (4, 4), "red")]
++    with patch("mlx_vlm.utils.prepare_inputs") as prepare:
++        prepare.return_value = {"input_ids": mx.array([[1, 2]])}
++        if not video:
++            prepare.return_value["pixel_values"] = mx.zeros((1, 4))
++        engine._prepare_vision_inputs(
++            [{"role": "user", "content": "Describe"}],
++            images=images,
++            videos=["clip.mp4"] if video else None,
++        )
++    prepare.assert_called_once()
++    engine._vlm_model.get_input_embeddings.assert_called_once()
++    if video:
++        engine._processor.video_processor.prepare.assert_called_once()
++    else:
++        assert prepare.call_args.kwargs["images"] == images
++
++
+ @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+ @pytest.mark.parametrize("family", ["mistral_large5", "muse_glimmer"])
+ @pytest.mark.parametrize("video", [False, True])

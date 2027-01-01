@@ -1,0 +1,1179 @@
+{
+  "reference": "R9",
+  "deployment": "R9",
+  "timed_launches": 124,
+  "unique_timed_controls": 48,
+  "paired_comparisons": 76,
+  "profile_launches": 40,
+  "completed_turns": 492,
+  "warmups": 164,
+  "method": "Each timing pair has three complete greedy replies per arm. Controls can be shared. Outputs including reasoning matched. Rates pool decoded tokens and time after each first event. Work deltas come from separate matched profiles. Positive work deltas mean extra work. A pilot has fewer than three timing pairs.",
+  "selection": "Require repeatable decode gains at short and 33K lengths for both tasks and both history modes, no persistent follow-up loss and no extra work in any matched profile. Keep inconclusive and pilot results separate.",
+  "offline_eight_rows": {
+    "starts": 1691,
+    "R9_missing_rows_positions_2_to_5": 428,
+    "a8_rescued": 98,
+    "a8_gained": 147,
+    "a8_lost": 90,
+    "a8_net": 57,
+    "a8_remaining_including_new": 425,
+    "b8_rescued": 139,
+    "b8_net": 33,
+    "b8_remaining_including_new": 465
+  },
+  "experiments": [
+    {
+      "name": "a8",
+      "change": "Reorder proposals when allocating eight rows.",
+      "workloads": [
+        {
+          "task": "python",
+          "input": "short",
+          "history": "fixed",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            33.815219,
+            33.687392,
+            33.782294
+          ],
+          "trial_decode_tps": [
+            34.134831,
+            34.076378,
+            33.933312
+          ],
+          "median_decode_change_pct": 0.8705,
+          "R9_median_followup_tps": 33.111954,
+          "trial_median_followup_tps": 33.450212,
+          "work_deltas": [
+            {
+              "cycles": -5,
+              "passes": -5,
+              "rows": -32,
+              "tiles": -4,
+              "draft_calls": -5,
+              "draft_rows": -112
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "prose",
+          "input": "short",
+          "history": "fixed",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            17.776482,
+            17.939563,
+            17.897745
+          ],
+          "trial_decode_tps": [
+            18.229536,
+            18.168054,
+            18.182028
+          ],
+          "median_decode_change_pct": 1.5884,
+          "R9_median_followup_tps": 17.962716,
+          "trial_median_followup_tps": 18.201782,
+          "work_deltas": [
+            {
+              "cycles": -21,
+              "passes": -21,
+              "rows": -170,
+              "tiles": -21,
+              "draft_calls": -21,
+              "draft_rows": -160
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "python",
+          "input": "33K",
+          "history": "fixed",
+          "pairs": 5,
+          "R9_first": [
+            true,
+            false,
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            29.751133,
+            29.798751,
+            29.436606,
+            29.627237,
+            29.413058
+          ],
+          "trial_decode_tps": [
+            29.471867,
+            29.76502,
+            29.845437,
+            29.47311,
+            29.343987
+          ],
+          "median_decode_change_pct": -0.5202,
+          "R9_median_followup_tps": 28.608213,
+          "trial_median_followup_tps": 28.636822,
+          "work_deltas": [
+            {
+              "cycles": 0,
+              "passes": 0,
+              "rows": -72,
+              "tiles": 0,
+              "draft_calls": 0,
+              "draft_rows": 0
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "decode unresolved"
+          ]
+        },
+        {
+          "task": "prose",
+          "input": "33K",
+          "history": "fixed",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            15.904259,
+            15.828177,
+            15.870466
+          ],
+          "trial_decode_tps": [
+            16.196137,
+            16.295536,
+            16.269867
+          ],
+          "median_decode_change_pct": 2.5166,
+          "R9_median_followup_tps": 16.209777,
+          "trial_median_followup_tps": 16.640945,
+          "work_deltas": [
+            {
+              "cycles": -28,
+              "passes": -28,
+              "rows": -745,
+              "tiles": -28,
+              "draft_calls": -28,
+              "draft_rows": -232
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "python",
+          "input": "short",
+          "history": "rolling",
+          "pairs": 3,
+          "R9_first": [
+            false,
+            true,
+            false
+          ],
+          "R9_decode_tps": [
+            33.74297,
+            33.661266,
+            33.842857
+          ],
+          "trial_decode_tps": [
+            34.064924,
+            33.919519,
+            34.064698
+          ],
+          "median_decode_change_pct": 0.9535,
+          "R9_median_followup_tps": 33.075199,
+          "trial_median_followup_tps": 33.442808,
+          "work_deltas": [
+            {
+              "cycles": -7,
+              "passes": -7,
+              "rows": -40,
+              "tiles": -5,
+              "draft_calls": -8,
+              "draft_rows": -56
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "prose",
+          "input": "short",
+          "history": "rolling",
+          "pairs": 3,
+          "R9_first": [
+            false,
+            true,
+            false
+          ],
+          "R9_decode_tps": [
+            18.466374,
+            18.437891,
+            18.484579
+          ],
+          "trial_decode_tps": [
+            18.706894,
+            18.767472,
+            18.712225
+          ],
+          "median_decode_change_pct": 1.3313,
+          "R9_median_followup_tps": 18.724754,
+          "trial_median_followup_tps": 18.951437,
+          "work_deltas": [
+            {
+              "cycles": -23,
+              "passes": -23,
+              "rows": -187,
+              "tiles": -23,
+              "draft_calls": -23,
+              "draft_rows": -152
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "python",
+          "input": "33K",
+          "history": "rolling",
+          "pairs": 5,
+          "R9_first": [
+            false,
+            true,
+            false,
+            true,
+            false
+          ],
+          "R9_decode_tps": [
+            30.053817,
+            30.299461,
+            30.136346,
+            30.333337,
+            30.30652
+          ],
+          "trial_decode_tps": [
+            30.601566,
+            30.126575,
+            30.564801,
+            30.103102,
+            30.434095
+          ],
+          "median_decode_change_pct": 0.4443,
+          "R9_median_followup_tps": 29.490841,
+          "trial_median_followup_tps": 29.502981,
+          "work_deltas": [
+            {
+              "cycles": -4,
+              "passes": -4,
+              "rows": -55,
+              "tiles": 0,
+              "draft_calls": -6,
+              "draft_rows": -48
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "decode unresolved"
+          ]
+        },
+        {
+          "task": "prose",
+          "input": "33K",
+          "history": "rolling",
+          "pairs": 3,
+          "R9_first": [
+            false,
+            true,
+            false
+          ],
+          "R9_decode_tps": [
+            15.924644,
+            15.921379,
+            15.89775
+          ],
+          "trial_decode_tps": [
+            16.246237,
+            16.199925,
+            16.188799
+          ],
+          "median_decode_change_pct": 1.7495,
+          "R9_median_followup_tps": 16.29539,
+          "trial_median_followup_tps": 16.545506,
+          "work_deltas": [
+            {
+              "cycles": -18,
+              "passes": -18,
+              "rows": -931,
+              "tiles": -18,
+              "draft_calls": -18,
+              "draft_rows": -160
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        }
+      ]
+    },
+    {
+      "name": "b8",
+      "change": "Give earlier children higher priority at eight rows.",
+      "workloads": [
+        {
+          "task": "python",
+          "input": "short",
+          "history": "fixed",
+          "pairs": 1,
+          "R9_first": [
+            false
+          ],
+          "R9_decode_tps": [
+            33.717832
+          ],
+          "trial_decode_tps": [
+            33.978437
+          ],
+          "median_decode_change_pct": 0.7729,
+          "R9_median_followup_tps": 33.029968,
+          "trial_median_followup_tps": 33.263184,
+          "work_deltas": [
+            {
+              "cycles": -11,
+              "passes": -11,
+              "rows": 0,
+              "tiles": 0,
+              "draft_calls": -11,
+              "draft_rows": -72
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "pilot"
+          ]
+        },
+        {
+          "task": "prose",
+          "input": "short",
+          "history": "fixed",
+          "pairs": 1,
+          "R9_first": [
+            false
+          ],
+          "R9_decode_tps": [
+            17.978254
+          ],
+          "trial_decode_tps": [
+            18.375973
+          ],
+          "median_decode_change_pct": 2.2122,
+          "R9_median_followup_tps": 18.07604,
+          "trial_median_followup_tps": 18.402025,
+          "work_deltas": [
+            {
+              "cycles": -38,
+              "passes": -38,
+              "rows": -304,
+              "tiles": -38,
+              "draft_calls": -38,
+              "draft_rows": -224
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "pilot"
+          ]
+        },
+        {
+          "task": "python",
+          "input": "33K",
+          "history": "fixed",
+          "pairs": 1,
+          "R9_first": [
+            false
+          ],
+          "R9_decode_tps": [
+            29.785292
+          ],
+          "trial_decode_tps": [
+            29.844657
+          ],
+          "median_decode_change_pct": 0.1993,
+          "R9_median_followup_tps": 28.561728,
+          "trial_median_followup_tps": 28.676031,
+          "work_deltas": [
+            {
+              "cycles": -11,
+              "passes": -11,
+              "rows": -34,
+              "tiles": -3,
+              "draft_calls": -12,
+              "draft_rows": -144
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "pilot"
+          ]
+        },
+        {
+          "task": "prose",
+          "input": "33K",
+          "history": "fixed",
+          "pairs": 1,
+          "R9_first": [
+            false
+          ],
+          "R9_decode_tps": [
+            15.866952
+          ],
+          "trial_decode_tps": [
+            16.457756
+          ],
+          "median_decode_change_pct": 3.7235,
+          "R9_median_followup_tps": 16.190146,
+          "trial_median_followup_tps": 16.803961,
+          "work_deltas": [
+            {
+              "cycles": -65,
+              "passes": -66,
+              "rows": 103,
+              "tiles": -66,
+              "draft_calls": -66,
+              "draft_rows": -488
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "pilot",
+            "more rows"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "dual",
+      "change": "Use a8 at eight rows and a separate ranking at sixteen.",
+      "workloads": [
+        {
+          "task": "python",
+          "input": "short",
+          "history": "fixed",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            33.717832,
+            33.782294,
+            33.627823
+          ],
+          "trial_decode_tps": [
+            34.277581,
+            34.335237,
+            34.138688
+          ],
+          "median_decode_change_pct": 1.6601,
+          "R9_median_followup_tps": 33.029968,
+          "trial_median_followup_tps": 33.674001,
+          "work_deltas": [
+            {
+              "cycles": -15,
+              "passes": -15,
+              "rows": -112,
+              "tiles": -14,
+              "draft_calls": -14,
+              "draft_rows": -192
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "prose",
+          "input": "short",
+          "history": "fixed",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            17.978254,
+            17.897745,
+            17.814985
+          ],
+          "trial_decode_tps": [
+            18.19951,
+            18.176229,
+            18.227189
+          ],
+          "median_decode_change_pct": 1.6861,
+          "R9_median_followup_tps": 17.962716,
+          "trial_median_followup_tps": 18.227098,
+          "work_deltas": [
+            {
+              "cycles": -21,
+              "passes": -21,
+              "rows": -170,
+              "tiles": -21,
+              "draft_calls": -21,
+              "draft_rows": -160
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "python",
+          "input": "33K",
+          "history": "fixed",
+          "pairs": 4,
+          "R9_first": [
+            true,
+            false,
+            true,
+            false
+          ],
+          "R9_decode_tps": [
+            29.785292,
+            29.436606,
+            29.960305,
+            29.413058
+          ],
+          "trial_decode_tps": [
+            29.834283,
+            29.818412,
+            29.987366,
+            30.175995
+          ],
+          "median_decode_change_pct": 1.0127,
+          "R9_median_followup_tps": 28.589912,
+          "trial_median_followup_tps": 28.951949,
+          "work_deltas": [
+            {
+              "cycles": -11,
+              "passes": -11,
+              "rows": -158,
+              "tiles": -8,
+              "draft_calls": -11,
+              "draft_rows": -40
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "decode repeat"
+          ]
+        },
+        {
+          "task": "prose",
+          "input": "33K",
+          "history": "fixed",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            15.866952,
+            15.870466,
+            15.859777
+          ],
+          "trial_decode_tps": [
+            16.191534,
+            16.215397,
+            16.202277
+          ],
+          "median_decode_change_pct": 2.1134,
+          "R9_median_followup_tps": 16.201464,
+          "trial_median_followup_tps": 16.521359,
+          "work_deltas": [
+            {
+              "cycles": -30,
+              "passes": -30,
+              "rows": -747,
+              "tiles": -30,
+              "draft_calls": -30,
+              "draft_rows": -248
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "python",
+          "input": "short",
+          "history": "rolling",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            33.842857,
+            33.827645,
+            33.712962
+          ],
+          "trial_decode_tps": [
+            34.139897,
+            34.09829,
+            34.138528
+          ],
+          "median_decode_change_pct": 0.919,
+          "R9_median_followup_tps": 33.182877,
+          "trial_median_followup_tps": 33.493957,
+          "work_deltas": [
+            {
+              "cycles": -11,
+              "passes": -11,
+              "rows": -72,
+              "tiles": -9,
+              "draft_calls": -13,
+              "draft_rows": -72
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "prose",
+          "input": "short",
+          "history": "rolling",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            18.484579,
+            18.312718,
+            18.399705
+          ],
+          "trial_decode_tps": [
+            18.67695,
+            18.669119,
+            18.74062
+          ],
+          "median_decode_change_pct": 1.5068,
+          "R9_median_followup_tps": 18.719395,
+          "trial_median_followup_tps": 18.863382,
+          "work_deltas": [
+            {
+              "cycles": -23,
+              "passes": -23,
+              "rows": -187,
+              "tiles": -23,
+              "draft_calls": -23,
+              "draft_rows": -160
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "python",
+          "input": "33K",
+          "history": "rolling",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            30.136346,
+            30.333337,
+            30.30652
+          ],
+          "trial_decode_tps": [
+            29.795087,
+            29.909128,
+            30.289517
+          ],
+          "median_decode_change_pct": -1.3112,
+          "R9_median_followup_tps": 29.490841,
+          "trial_median_followup_tps": 29.477675,
+          "work_deltas": [
+            {
+              "cycles": -4,
+              "passes": -4,
+              "rows": -128,
+              "tiles": 0,
+              "draft_calls": -5,
+              "draft_rows": -72
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "decode loss"
+          ]
+        },
+        {
+          "task": "prose",
+          "input": "33K",
+          "history": "rolling",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            15.89775,
+            15.907591,
+            15.885804
+          ],
+          "trial_decode_tps": [
+            16.218739,
+            15.898086,
+            16.137256
+          ],
+          "median_decode_change_pct": 1.5065,
+          "R9_median_followup_tps": 16.291064,
+          "trial_median_followup_tps": 16.50353,
+          "work_deltas": [
+            {
+              "cycles": -18,
+              "passes": -18,
+              "rows": -947,
+              "tiles": -18,
+              "draft_calls": -18,
+              "draft_rows": -160
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "decode repeat"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "earlywide",
+      "change": "Use b8 at eight rows and the dual ranking at sixteen.",
+      "workloads": [
+        {
+          "task": "python",
+          "input": "short",
+          "history": "fixed",
+          "pairs": 1,
+          "R9_first": [
+            false
+          ],
+          "R9_decode_tps": [
+            33.850586
+          ],
+          "trial_decode_tps": [
+            34.285576
+          ],
+          "median_decode_change_pct": 1.285,
+          "R9_median_followup_tps": 33.205651,
+          "trial_median_followup_tps": 33.615766,
+          "work_deltas": [
+            {
+              "cycles": -16,
+              "passes": -16,
+              "rows": -64,
+              "tiles": -8,
+              "draft_calls": -16,
+              "draft_rows": -112
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "pilot"
+          ]
+        },
+        {
+          "task": "prose",
+          "input": "short",
+          "history": "fixed",
+          "pairs": 1,
+          "R9_first": [
+            false
+          ],
+          "R9_decode_tps": [
+            17.856249
+          ],
+          "trial_decode_tps": [
+            18.370268
+          ],
+          "median_decode_change_pct": 2.8786,
+          "R9_median_followup_tps": 17.901471,
+          "trial_median_followup_tps": 18.393419,
+          "work_deltas": [
+            {
+              "cycles": -39,
+              "passes": -39,
+              "rows": -312,
+              "tiles": -39,
+              "draft_calls": -39,
+              "draft_rows": -240
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "pilot"
+          ]
+        },
+        {
+          "task": "prose",
+          "input": "33K",
+          "history": "fixed",
+          "pairs": 1,
+          "R9_first": [
+            false
+          ],
+          "R9_decode_tps": [
+            15.850978
+          ],
+          "trial_decode_tps": [
+            16.365817
+          ],
+          "median_decode_change_pct": 3.248,
+          "R9_median_followup_tps": 16.173455,
+          "trial_median_followup_tps": 16.671982,
+          "work_deltas": [
+            {
+              "cycles": -65,
+              "passes": -66,
+              "rows": 107,
+              "tiles": -66,
+              "draft_calls": -66,
+              "draft_rows": -488
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "pilot",
+            "more rows"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "repriced",
+      "change": "Use earlywide rankings with the original probabilities for cost estimates.",
+      "workloads": [
+        {
+          "task": "python",
+          "input": "short",
+          "history": "fixed",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            33.687392,
+            33.627823,
+            33.786981
+          ],
+          "trial_decode_tps": [
+            34.368626,
+            34.420741,
+            34.339668
+          ],
+          "median_decode_change_pct": 2.0222,
+          "R9_median_followup_tps": 32.996627,
+          "trial_median_followup_tps": 33.65474,
+          "work_deltas": [
+            {
+              "cycles": -19,
+              "passes": -19,
+              "rows": -128,
+              "tiles": -16,
+              "draft_calls": -18,
+              "draft_rows": -144
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "prose",
+          "input": "short",
+          "history": "fixed",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            17.939563,
+            17.814985,
+            17.971773
+          ],
+          "trial_decode_tps": [
+            18.368162,
+            18.347681,
+            18.29715
+          ],
+          "median_decode_change_pct": 2.275,
+          "R9_median_followup_tps": 18.01068,
+          "trial_median_followup_tps": 18.362191,
+          "work_deltas": [
+            {
+              "cycles": -39,
+              "passes": -39,
+              "rows": -339,
+              "tiles": -39,
+              "draft_calls": -39,
+              "draft_rows": -240
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "python",
+          "input": "33K",
+          "history": "fixed",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            29.798751,
+            29.960305,
+            29.627237
+          ],
+          "trial_decode_tps": [
+            30.129551,
+            29.386367,
+            30.085895
+          ],
+          "median_decode_change_pct": 0.9636,
+          "R9_median_followup_tps": 28.608213,
+          "trial_median_followup_tps": 28.987331,
+          "work_deltas": [
+            {
+              "cycles": -11,
+              "passes": -11,
+              "rows": -208,
+              "tiles": -9,
+              "draft_calls": -11,
+              "draft_rows": -56
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "decode repeat"
+          ]
+        },
+        {
+          "task": "prose",
+          "input": "33K",
+          "history": "fixed",
+          "pairs": 3,
+          "R9_first": [
+            true,
+            false,
+            true
+          ],
+          "R9_decode_tps": [
+            15.828177,
+            15.859777,
+            15.964355
+          ],
+          "trial_decode_tps": [
+            16.254035,
+            16.19636,
+            16.151544
+          ],
+          "median_decode_change_pct": 2.1222,
+          "R9_median_followup_tps": 16.209777,
+          "trial_median_followup_tps": 16.527068,
+          "work_deltas": [
+            {
+              "cycles": -33,
+              "passes": -33,
+              "rows": -886,
+              "tiles": -33,
+              "draft_calls": -33,
+              "draft_rows": -272
+            }
+          ],
+          "passed": true,
+          "reasons": []
+        },
+        {
+          "task": "python",
+          "input": "short",
+          "history": "rolling",
+          "pairs": 1,
+          "R9_first": [
+            false
+          ],
+          "R9_decode_tps": [
+            33.661266
+          ],
+          "trial_decode_tps": [
+            34.11832
+          ],
+          "median_decode_change_pct": 1.3578,
+          "R9_median_followup_tps": 32.965797,
+          "trial_median_followup_tps": 33.337387,
+          "work_deltas": [
+            {
+              "cycles": -14,
+              "passes": -14,
+              "rows": -74,
+              "tiles": -9,
+              "draft_calls": -16,
+              "draft_rows": -16
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "pilot"
+          ]
+        },
+        {
+          "task": "prose",
+          "input": "short",
+          "history": "rolling",
+          "pairs": 1,
+          "R9_first": [
+            false
+          ],
+          "R9_decode_tps": [
+            18.437891
+          ],
+          "trial_decode_tps": [
+            18.779362
+          ],
+          "median_decode_change_pct": 1.852,
+          "R9_median_followup_tps": 18.681953,
+          "trial_median_followup_tps": 18.938529,
+          "work_deltas": [
+            {
+              "cycles": -29,
+              "passes": -29,
+              "rows": -260,
+              "tiles": -29,
+              "draft_calls": -29,
+              "draft_rows": -208
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "pilot"
+          ]
+        },
+        {
+          "task": "python",
+          "input": "33K",
+          "history": "rolling",
+          "pairs": 1,
+          "R9_first": [
+            false
+          ],
+          "R9_decode_tps": [
+            30.299461
+          ],
+          "trial_decode_tps": [
+            30.189706
+          ],
+          "median_decode_change_pct": -0.3622,
+          "R9_median_followup_tps": 29.502244,
+          "trial_median_followup_tps": 29.211757,
+          "work_deltas": [
+            {
+              "cycles": 3,
+              "passes": 3,
+              "rows": -141,
+              "tiles": 6,
+              "draft_calls": 2,
+              "draft_rows": -72
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "pilot",
+            "more cycles, passes, tiles, draft calls"
+          ]
+        },
+        {
+          "task": "prose",
+          "input": "33K",
+          "history": "rolling",
+          "pairs": 1,
+          "R9_first": [
+            false
+          ],
+          "R9_decode_tps": [
+            15.921379
+          ],
+          "trial_decode_tps": [
+            16.204227
+          ],
+          "median_decode_change_pct": 1.7765,
+          "R9_median_followup_tps": 16.316111,
+          "trial_median_followup_tps": 16.57246,
+          "work_deltas": [
+            {
+              "cycles": -30,
+              "passes": -30,
+              "rows": -1073,
+              "tiles": -30,
+              "draft_calls": -30,
+              "draft_rows": -248
+            }
+          ],
+          "passed": false,
+          "reasons": [
+            "pilot"
+          ]
+        }
+      ]
+    }
+  ],
+  "profile_only": [
+    {
+      "name": "earlywide",
+      "task": "python",
+      "input": "33K",
+      "history": "fixed",
+      "work_deltas": [
+        {
+          "cycles": -20,
+          "passes": -20,
+          "rows": -124,
+          "tiles": -13,
+          "draft_calls": -21,
+          "draft_rows": -128
+        }
+      ],
+      "pairs": 0,
+      "passed": false,
+      "note": "Instrumented launches only. No separate timing pair for this case."
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+diff --git a/omlx/patches/m6_layout.py b/omlx/patches/m6_layout.py
+index bcf2f5a2dbaaa2250fd210894dbcff52662813ce..6d22af67dec06ccc6a0e3dd9ca3691ff0bab7980 100644
+--- a/omlx/patches/m6_layout.py
++++ b/omlx/patches/m6_layout.py
+@@ -168,6 +168,8 @@ def select(model, ordered, *, draft=False):
+             return
+         raise
+     model._m6_ordered = ordered
++    if not draft:
++        model._m6_release_pending = ordered
+     logger.info(
+         "M6 draft layout ordered=%s in %.3fs, peak %d"
+         if draft
+diff --git a/omlx/scheduler.py b/omlx/scheduler.py
+index 5b553466fca7f6e43eafc15d7ed388c5e6e882d4..e98e330709392124825d702f15343ffe3bf00e79 100644
+--- a/omlx/scheduler.py
++++ b/omlx/scheduler.py
+@@ -13901,6 +13901,31 @@ class Scheduler:
+         self._pending_memory_requeue = True
+         return len(live)
+
++    def _m6_layout_needs_clear(self) -> bool:
++        """Retire scratch from a single-client target layout change once."""
++        model = getattr(self, "model", None)
++        lm = getattr(model, "_language_model", None)
++        if lm is None:
++            lm = getattr(model, "language_model", model)
++        body = getattr(lm, "model", None)
++        if getattr(body, "_m6_release_pending", False) is not True:
++            return False
++        body._m6_release_pending = False
++        if (
++            not self._prefill_memory_guard
++            or self._memory_limit_bytes <= 0
++            or self._deferred_clear_at is not None
++            or len(self.running) != 1
++        ):
++            return False
++        pool = mx.get_cache_memory()
++        release = pool >= Scheduler._CHUNK_BACKPRESSURE_FLOOR_BYTES
++        logger.info(
++            "M6 post-conversion pool=%d active=%d soft=%d release=%s",
++            pool, mx.get_active_memory(), self._memory_limit_bytes, release,
++        )
++        return release
++
+     def _row_local_decode_needs_clear(self) -> bool:
+         if not self._prefill_memory_guard or self._memory_limit_bytes <= 0:
+             return False
+@@ -17892,6 +17917,9 @@ class Scheduler:
+         # pooled and the enforcer wedged at hard pressure.
+         if self._consume_pressure_clear():
+             should_clear = True
++        # Consume the marker even when another clear is already due.
++        if Scheduler._m6_layout_needs_clear(self):
++            should_clear = True
+         if should_clear or self._row_local_decode_needs_clear():
+             Scheduler._clear_cache(self)
+             # Route preflight cannot call mx.get_active_memory() from the

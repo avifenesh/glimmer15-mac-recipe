@@ -1,0 +1,24 @@
+{
+  "version": 4,
+  "models": {
+    "glimmer15": {
+      "dflash_enabled": true,
+      "turboquant_kv_enabled": true,
+      "turboquant_kv_scheme": "affine8",
+      "turboquant_kv_bits": 8,
+      "turboquant_skip_last": false,
+      "max_context_window": 262144,
+      "mtp_fixed_depth": null,
+      "mtp_adaptive_max_depth": null,
+      "vision_encoder_on_demand": true,
+      "dflash_draft_window_size": 1024,
+      "is_pinned": true,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 64,
+      "force_sampling": false,
+      "dflash_verify_mode": "adaptive",
+      "max_tokens": 1048576
+    }
+  }
+}

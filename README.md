@@ -1,5 +1,7 @@
 # Muse Glimmer 1.5 30B on a Mac
 
+**On a 24 GB Mac, use the [Q24 recipe](q24/README.md).** I measured up to 33.84 tokens/s on short Python and 18.48 on short prose with one client on a virtual M6. Q24 has its own [weights](https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-oQ4e-24GB-MLX), installer and SSD cache. The commands below install the larger model.
+
 I ran three sessions of Meta's Muse Glimmer 1.5 30B at 988K tokens each on a 64 GB M5 Pro. The recipe installs the [oQ4e model](https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-oQ4e-MLX), its [DFlash drafter](https://huggingface.co/Avifenesh/Muse-Glimmer-1.5-30B-INT4-assistant-MLX-g128) and my prebuilt oMLX fork with 8-bit KV. The engine stays pinned as upstream changes.
 
 ## Install
@@ -116,7 +118,7 @@ The single-session short run used 9,216 tokens over 24 answers. Warm medians exc
 |---|---|
 | 64 GB | three sessions of 988K tokens, measured |
 | 48 GB | about 2.3M tokens, for example two of 1M or three of 750K. An estimate, not run on a 48 GB Mac |
-| 24 GB | A 988K session exceeds the budget. I estimate 24.46 GiB for the full model, drafter and KV alone, before working memory and macOS. |
+| 24 GB | [Q24](q24/README.md) serves one session with a 262,144-token window. I tested a 260,353-token prompt. The cold run answered all three questions but ran short of SSD space for prefix reuse. |
 
 The 48 GB estimate assumes 40 GB available to the GPU. The stock macOS limit and other apps can reduce that budget.
 

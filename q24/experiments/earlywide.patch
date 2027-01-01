@@ -1,0 +1,122 @@
+--- a/omlx/speculative/dflash/drafter.py
++++ b/omlx/speculative/dflash/drafter.py
+@@ -1303,6 +1303,8 @@
+                 and getattr(rows[0][0].depth_sizer, "tree_budget", None) is not None
+             ):
+                 options["ranked"] = True
++                if isinstance(rows[0][0].depth_sizer.tree_budget, M6TreeBudget):
++                    options["row_allocation"] = block in (8, 16)
+             proposals = select(
+                 selector,
+                 draft_hidden,
+--- a/omlx/speculative/dflash/kernels.py
++++ b/omlx/speculative/dflash/kernels.py
+@@ -216,6 +216,7 @@
+     + """
+     constexpr int N = P + 1;
+     const float bias[3] = {0.15f, -0.8f, -1.2f};
++    bool side = false;
+     threadgroup int token[N], parent[N], depth[N], child[N * M];
+     threadgroup float chance[N], open[N * M], law[N * C];
+     if (sg == 0 && lane == 0) {
+@@ -250,20 +251,62 @@
+             }
+             if (live)
+                 law[n * C + int(lane)] = leaf ? 0.0f : share;
+-            float left = 1.0f;
+-            for (int o = 0; o < M; ++o) {
+-                float top = leaf ? -INFINITY : simd_max(key);
+-                int pick = simd_min(key == top ? int(lane) : 32);
+-                bool drawn = top > -INFINITY;
+-                float q = clamp(simd_sum(int(lane) == pick ? soft : 0.0f), 1e-6f, 1.0f - 1e-6f);
+-                float hit = min(left, 1.0f / (1.0f + exp(-0.55f * log(q / (1.0f - q)) - bias[o])));
+-                left = max(left - hit, 1e-6f);
++            if (RowAllocation) {
++                float3 p;
++                float u = live ? float(unary[row * C + int(lane)]) : -INFINITY;
++                float peak = simd_max(u);
++                float3 gap;
++                for (int o = 0; o < M; ++o) {
++                    float top = leaf ? -INFINITY : simd_max(key);
++                    int pick = simd_min(key == top ? int(lane) : 32);
++                    p[o] = simd_sum(int(lane) == pick ? soft : 0.0f);
++                    gap[o] = max(-8.0f, simd_sum(int(lane) == pick ? u - peak : 0.0f));
++                    if (lane == 0)
++                        child[n * M + o] = top > -INFINITY ? cand[row * C + pick] : -1;
++                    if (int(lane) == pick) key = -INFINITY;
++                }
+                 if (lane == 0) {
+-                    child[n * M + o] = drawn ? cand[row * C + pick] : -1;
+-                    open[n * M + o] = drawn ? chance[n] * hit : -1.0f;
++                    float3 q3 = clamp(p, 1e-6f, 1.0f - 1e-6f);
++                    // Estimate conditional acceptance for each sibling.
++                    constexpr bool early = N == 8;
++                    float3 z = (early ? float3(0.0328500f, -0.3743800f, 0.1040200f) : float3(-1.5958200f, -1.6599900f, -0.8749300f));
++                    z += (early ? float3(0.6986100f, 0.6253400f, 0.8188600f) : float3(0.5873700f, 0.5967100f, 0.7723200f)) * log(q3 / (1.0f - q3));
++                    z += (early ? float3(0.1703400f, -0.0976600f, -0.1434000f) : float3(0.1673300f, -0.0220300f, -0.1475400f)) * float(level == 0);
++                    z += (early ? float3(-0.0514700f, -0.0072500f, -0.0011000f) : float3(-0.0293400f, -0.0053000f, -0.0199000f)) * float(min(level, 6));
++                    z += (early ? float3(-0.3536900f, -0.0551000f, -0.2057100f) : float3(-0.3769200f, -0.1579800f, -0.0843000f)) * float(side);
++                    z += (early ? float3(-0.2963700f, -0.1653000f, -0.4105700f) : float3(1.3930000f, 0.9010500f, 0.6321500f)) * p.x;
++                    z += (early ? float3(0.5238200f, 0.7637700f, -0.7899200f) : float3(1.6735400f, 2.2448699f, 0.2390300f)) * p.y;
++                    z += (early ? float3(0.0508600f, 0.0610600f, 0.0014400f) : float3(0.0491400f, 0.0337800f, 0.0342400f)) * gap;
++                    z += (early ? float3(0.1944500f, 0.1572300f, 0.3435300f) : float3(0.4199200f, 0.2498300f, 0.0534900f)) * step(float3(0.0f), gap);
++                    if (early) z += float3(-1.8856699f, -1.2961800f, -1.2205900f) * (1.0f - (p.x + p.y + p.z));
++                    if (early) z += float3(-0.3644900f, 0.1108700f, 0.6963900f) * (10.0f * max(0.0f, p.x - 0.9f));
++                    if (early) z += float3(-0.0257900f, -0.0608300f, 0.1261400f) * float(p.x < 0.5f);
++                    if (early) z += float3(-0.1941200f, -0.1687100f, -0.2384200f) * float(gap.x < 0.0f);
++                    float3 h = 1.0f / (1.0f + exp(-z));
++                    if (early) h.x = pow(h.x, 1.50f);
++                    h.y = min(h.y, max(1e-6f, 1.0f - h.x));
++                    h.z = min(h.z, max(1e-6f, max(1e-6f, 1.0f - h.x) - h.y));
++                    for (int o = 0; o < M; ++o) {
++                        int pos = n * M + o;
++                        open[pos] = child[pos] >= 0 ? chance[n] * h[o] : -1.0f;
++                    }
+                 }
+-                if (int(lane) == pick)
+-                    key = -INFINITY;
++            } else {
++                float left = 1.0f;
++                for (int o = 0; o < M; ++o) {
++                    float top = leaf ? -INFINITY : simd_max(key);
++                    int pick = simd_min(key == top ? int(lane) : 32);
++                    bool drawn = top > -INFINITY;
++                    float q = clamp(simd_sum(int(lane) == pick ? soft : 0.0f), 1e-6f, 1.0f - 1e-6f);
++                    float hit = min(left, 1.0f / (1.0f + exp(-0.55f * log(q / (1.0f - q)) - bias[o])));
++                    left = max(left - hit, 1e-6f);
++                    if (lane == 0) {
++                        child[n * M + o] = drawn ? cand[row * C + pick] : -1;
++                        open[n * M + o] = drawn ? chance[n] * hit : -1.0f;
++                    }
++                    if (int(lane) == pick)
++                        key = -INFINITY;
++                }
+             }
+             if (lane == 0 && n + 1 < N) {
+                 int best = 0;
+@@ -272,6 +315,7 @@
+                 token[n + 1] = child[best];
+                 chance[n + 1] = open[best];
+                 parent[n + 1] = best / M;
++                if (RowAllocation) side = (best % M) != 0;
+                 depth[n + 1] = depth[best / M] + 1;
+                 open[best] = -1.0f;
+             }
+--- a/omlx/speculative/dflash/selection.py
++++ b/omlx/speculative/dflash/selection.py
+@@ -233,6 +233,7 @@
+     valid_vocab_size: int | None = None,
+     rows=None,
+     ranked: bool = False,
++    row_allocation: bool = False,
+ ) -> list[tuple]:
+     """``select_fused`` with a tree of drafts, for one request."""
+     inputs = _selector_inputs(
+@@ -254,6 +255,7 @@
+             ("R", inputs[4].shape[-1]),
+             ("M", TREE_CHILDREN),
+             ("Ranked", ranked),
++            ("RowAllocation", bool(ranked and row_allocation and nodes in (8, 16))),
+         ],
+         grid=(32 * width, 1, 1),
+         threadgroup=(32 * width, 1, 1),
